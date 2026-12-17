@@ -40,8 +40,8 @@ fn keys() -> Vec<K> {
         K { key_to: Some(-546), ..k("6f2e91a0", "6f2e91a0-44c1-4d7b-9a3e-1c58 копия", "Сидорова Анна Павловна", ("Сидорова", "Анна Павловна"), Some("ООО «Ромашка-Электро»"), -912, 4150, 3, 9) },
         k("Kotova-270113", "IP_Kotova_VI_do_13.01.2027", "Котова Вера Ильинична", ("Котова", "Вера Ильинична"), None, -339, 27, 4, 14),
         k("Zvezd-261225", "OOO_Zvezda_Plyus_Belova_IP_do_25.12.2026", "ООО «Звезда Плюс»", ("Белова", "Ирина Петровна"), Some("ООО «Звезда Плюс»"), -357, 8, 5, 12),
-        k("Sever-270121", "OOO_Severnyj_port_Lebedev_GR_do_21.01.2027", "Лебедев Глеб Романович", ("Лебедев", "Глеб Романович"), Some("ООО «Северный порт»"), -330, 35, 6, 14),
-        k("Lebedev2", "Lebedev копия", "Лебедев Глеб Романович", ("Лебедев", "Глеб Романович"), Some("ООО «Северный порт»"), -330, 35, 6, 14),
+        k("Sever-270121", "OOO_Severnyj_port_Lebedev_GR_do_21.01.2027", "Лебедев Глеб Романович", ("Лебедев", "Глеб Романович"), Some(LONG_ORG), -330, 35, 6, 14),
+        k("Lebedev2", "Lebedev копия", "Лебедев Глеб Романович", ("Лебедев", "Глеб Романович"), Some(LONG_ORG), -330, 35, 6, 14),
         k("Globu-260724", "OOO_Globus_Morozova_YuA_do_24.07.2026", "ООО «Глобус»", ("Морозова", "Юлия Андреевна"), Some("ООО «Глобус»"), -511, -146, 7, 6),
         K { from_cer: true, ..k("Orbit-270306", "OOO_Orbita_Zajceva_PI_do_06.03.2027", "Зайцева Полина Игоревна", ("Зайцева", "Полина Игоревна"), Some("ООО «Орбита»"), -286, 79, 8, 0) },
         K { alg: KeyAlg::Gost2001, ..k("a91c33f0", "Orlov", "Орлов Степан Ильич", ("Орлов", "Степан Ильич"), Some("ООО «Вектор»"), -1359, -994, 9, 0) },
@@ -50,6 +50,9 @@ fn keys() -> Vec<K> {
         k("Maple-270905", "OOO_Klen_Sokolova_ES_do_05.09.2027", "Соколова Елена Сергеевна", ("Соколова", "Елена Сергеевна"), Some("ООО «Клён»"), -102, 262, 12, 13),
     ]
 }
+
+/// Длинное название — проверка переноса в карточке.
+const LONG_ORG: &str = "ООО «Северный морской торговый порт и транспортно-логистическая компания»";
 
 fn sid(p: usize) -> String { format!("S-1-5-21-0-0-0-{}", 1001 + p) }
 
@@ -71,7 +74,8 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
             inn_le: k.org.map(|_| format!("770000{:04}", k.thumb as u32 * 11)),
             kpp: k.org.map(|_| "770001001".into()),
             snils: Some(format!("000000{:05}", k.thumb as u32 * 7)),
-            serial_hex: format!("7C00{:02X}1E5A9B00000A{:02X}", k.thumb, k.thumb),
+            // 40 hex-символов, как у настоящих УЦ: проверка переноса в карточке
+            serial_hex: format!("7C00{:02X}1E5A9B00000A{:02X}0000F3D2C1B0A9988776", k.thumb, k.thumb),
             issuer_cn: "УЦ «Пример»".into(),
             not_before: day(k.from),
             not_after: day(k.to),
@@ -96,11 +100,28 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
             if !certs.iter().any(|s| s.cert.thumbprint == [k.thumb; 20]) { certs.push(stored()); }
         }
     }
+    // «Нет на K»: истёкший (на ПК и у двух пользователей), отозванный (на ПК), действующий (у одного пользователя)
+    let orphans = [
+        (20u8, "Тихонов Олег Васильевич", "ООО «Полюс»", -700, -40, vec![lm, 0, 1]),
+        (21, "Гусева Мария Андреевна", "ООО «Ладога»", -200, 160, vec![lm]),
+        (22, "Комаров Илья Степанович", "ООО «Меридиан»", -60, 300, vec![2]),
+    ];
+    for (t, cn, org, from, to, locs) in orphans {
+        let (sn, given) = cn.split_once(' ').unwrap();
+        let ci = CertInfo {
+            der: vec![], thumbprint: [t; 20], cn: cn.into(), surname: Some(sn.into()), given: Some(given.into()), org: Some(org.into()),
+            inn: Some(inn(t)), inn_le: None, kpp: None, snils: None, serial_hex: format!("01D7{t:02X}C0FFEE00000000000000000000000000{t:02X}"),
+            issuer_cn: "УЦ «Пример»".into(), not_before: day(from), not_after: day(to), key_not_after: None, gost: true, key_alg: KeyAlg::Gost2012_256,
+        };
+        let prov = ProvInfo { container: format!(r"\\.\FAT12_K\old_{t}"), prov_name: "Crypto-Pro".into(), prov_type: 80, key_spec: 1 };
+        for l in locs { stores[l].1.push(StoredCert { cert: ci.clone(), prov: Some(prov.clone()) }); }
+    }
     let profiles = USERS.iter().enumerate()
         .map(|(i, u)| rcf::profiles::Profile { sid: sid(i), path: PathBuf::from(format!(r"C:\Users\{u}")) }).collect();
     let mut cache = RevCache::new();
     cache.insert([12; 20], Revocation::Revoked);
     cache.insert([2; 20], Revocation::Good);
-    let w = World { root, containers, stores, reg: vec![], now, gost_only: true, k_volume: Some(r"FAT12\DEMO_K".into()), profiles, incomplete: vec![] };
+    cache.insert([21; 20], Revocation::Revoked);
+    let w = World { root, containers, stores, reg: vec![], now, gost_only: true, k_volume: Some(r"FAT12\DEMO_K".into()), profiles, incomplete: vec![], revoked: Default::default() };
     (w, cache)
 }

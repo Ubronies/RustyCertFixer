@@ -28,6 +28,10 @@ export struct Details {
     new-name: string,
     on-pc: string,
     in-profiles: int,
+    // «Ещё в профилях: N» / «Профили: N (имена)»; пусто — строки нет
+    profiles-line: string,
+    // сертификат без папки на K
+    no-k: bool,
     has-cert: bool,
     can-delete: bool,
 }
@@ -46,7 +50,8 @@ component Field inherits HorizontalLayout {
         font-weight: root.strong ? 600 : 400;
         font-family: root.mono ? Theme.mono : "";
         font-size: root.mono ? 12px : 13px;
-        wrap: word-wrap;
+        // длинный серийный номер без пробелов переносится по символам, а не прокручивается вбок
+        wrap: root.mono ? char-wrap : word-wrap;
         horizontal-stretch: 1;
     }
 }
@@ -79,11 +84,13 @@ component RenamePair inherits VerticalLayout {
     HorizontalLayout {
         alignment: start;
         Rectangle {
+            // длинное имя контейнера переносится по символам, а не уходит за край
+            max-width: root.width;
             background: Theme.ok-bg;
             border-radius: 3px;
             HorizontalLayout {
                 padding-left: 4px; padding-right: 4px; padding-top: 1px; padding-bottom: 1px;
-                Text { text: root.new; font-family: Theme.mono; font-size: 12px; color: Theme.ink; wrap: word-wrap; }
+                Text { text: root.new; font-family: Theme.mono; font-size: 12px; color: Theme.ink; wrap: char-wrap; }
             }
         }
     }
@@ -109,8 +116,12 @@ export component DetailsPane inherits Rectangle {
         wrap: word-wrap;
     }
 
-    if root.d.shown: ScrollView {
+    if root.d.shown: sv := ScrollView {
+        // только вертикальная прокрутка: длинные значения переносятся
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
         VerticalLayout {
+            width: sv.visible-width;
             padding-left: 20px; padding-right: 20px; padding-top: 18px; padding-bottom: 18px;
             alignment: start;
             HorizontalLayout {
@@ -158,8 +169,8 @@ export component DetailsPane inherits Rectangle {
                 Btn { text: "Копировать ИНН"; enabled: root.enabled && root.d.inn != "—"; clicked => { root.copy-inn(); } }
                 Btn { text: "Копировать отпечаток"; enabled: root.enabled && root.d.has-cert; clicked => { root.copy-thumb(); } }
             }
-            Rectangle { height: 8px; }
-            HorizontalLayout {
+            if !root.d.no-k: Rectangle { height: 8px; }
+            if !root.d.no-k: HorizontalLayout {
                 alignment: start;
                 Btn { text: "Проверить ключ"; enabled: root.enabled && root.d.has-cert && !root.busy && !root.demo; clicked => { root.test-key(); } }
             }
@@ -171,21 +182,23 @@ export component DetailsPane inherits Rectangle {
                 RenamePair { old: root.d.old-name; new: root.d.new-name; }
             }
 
-            Section { text: "Установлен в «Личное»"; }
+            Section { text: "Где установлен"; }
+            if root.d.no-k: Text { text: "Папки на K нет — удалить можно, только если истёк или отозван"; color: Theme.ink-3; wrap: word-wrap; }
             Text {
-                text: "Установлен на компьютере: " + (root.d.on-pc == "—" ? "хранилище не прочитано" : root.d.on-pc);
+                text: "Компьютер: " + (root.d.on-pc == "—" ? "хранилище не прочитано" : root.d.on-pc);
                 color: Theme.ink-2;
             }
-            if root.d.in-profiles > 0: Text {
-                text: "Ещё в профилях: \{root.d.in-profiles}";
+            if root.d.profiles-line != "": Text {
+                text: root.d.profiles-line;
                 color: Theme.ink-3;
+                wrap: word-wrap;
             }
             Rectangle { height: 18px; }
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
                 Btn { text: "Удалить отовсюду…"; danger: true; enabled: root.enabled && root.d.can-delete && !root.busy; clicked => { root.delete-one(); } }
-                Btn { text: "Показать на K"; enabled: root.enabled; clicked => { root.show-on-k(); } }
+                if !root.d.no-k: Btn { text: "Показать на K"; enabled: root.enabled; clicked => { root.show-on-k(); } }
             }
         }
     }

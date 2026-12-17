@@ -42,6 +42,7 @@ fn world(root: &Path, stores: Vec<StoredCert>, vol: Option<&str>) -> World {
         k_volume: vol.map(Into::into),
         profiles: vec![Profile { sid: S1.into(), path: root.join("profile") }],
         incomplete: vec![],
+        revoked: Default::default(),
     }
 }
 
@@ -119,7 +120,7 @@ fn daily_auto_delete_removes_expired() {
 }
 
 #[test]
-fn daily_empty_plans_make_no_zip_and_revoked_are_only_logged() {
+fn daily_empty_plans_make_no_zip_and_revoked_kept_without_auto_delete() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
     let der = make_cert(Spec { not_after: VALID, ..Spec::default() });
@@ -130,7 +131,7 @@ fn daily_empty_plans_make_no_zip_and_revoked_are_only_logged() {
     let installed = vec![StoredCert { cert: scan(r).unwrap()[0].cert.clone().unwrap(), prov: Some(prov) }];
     let mut f = fake(r);
     let mut log = vec![];
-    let rc = run_daily_with(&settings(true), &mut || Ok(world(r, installed.clone(), Some(VOL))), &mut f,
+    let rc = run_daily_with(&settings(false), &mut || Ok(world(r, installed.clone(), Some(VOL))), &mut f,
         &mut |l| log.push(l.to_string()), &mut |_| true);
     assert_eq!(rc, 0, "{log:#?}");
     assert!(f.calls.is_empty(), "{:?}", f.calls);
@@ -191,7 +192,7 @@ fn daily_skips_delete_when_world_incomplete() {
     assert_eq!(rc, 0, "{log:#?}");
     assert!(r.join("exp.000").is_dir());
     assert!(f.calls.is_empty(), "{:?}", f.calls);
-    assert!(log.iter().any(|l| l.contains("Удаление истёкших пропущено") && l.contains("профиль Иванов")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("Удаление истёкших и отозванных пропущено") && l.contains("профиль Иванов")), "{log:#?}");
 }
 
 #[test]
@@ -225,4 +226,21 @@ fn daily_skips_rename_when_world_incomplete() {
     assert_eq!(rc, 0, "{log:#?}");
     assert!(r.join("old.000").is_dir(), "{log:#?}");
     assert!(log.iter().any(|l| l.contains("Переименование пропущено") && l.contains("профиль Иванов")), "{log:#?}");
+}
+
+#[test]
+fn daily_auto_delete_removes_revoked_with_injected_check() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "rev.000", "rev", VALID);
+    let mut f = fake(r);
+    let mut log = vec![];
+    let mut asked = 0;
+    let rc = run_daily_with(&settings(true), &mut || Ok(world(r, vec![], Some(VOL))), &mut f,
+        &mut |l| log.push(l.to_string()), &mut |_| { asked += 1; true });
+    assert_eq!(rc, 0, "{log:#?}");
+    assert_eq!(asked, 1, "один сертификат — одна проверка");
+    assert!(!f.calls.iter().any(|c| c.starts_with("add")), "отозванный не ставим: {:?}", f.calls);
+    assert!(scan(r).unwrap().is_empty(), "папка отозванного удалена: {log:#?}");
+    assert!(zips(r).iter().any(|z| z.contains("_delete")), "{:?}", zips(r));
 }

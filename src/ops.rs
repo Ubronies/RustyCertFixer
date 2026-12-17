@@ -42,6 +42,8 @@ pub struct World {
     pub profiles: Vec<crate::profiles::Profile>,
     /// Что при чтении пропущено (занятый куст профиля, хранилище компьютера). Непусто — удаление не делается.
     pub incomplete: Vec<String>,
+    /// Отпечатки с подтверждённым отзывом (`Revocation::Revoked`): удаляются как истёкшие. Не проверено — не здесь.
+    pub revoked: HashSet<[u8; 20]>,
 }
 
 pub const LOCAL_MACHINE: &str = "LocalMachine";
@@ -69,6 +71,12 @@ enum Target { KName(String), KFolder(String), Reg(String), Foreign }
 
 impl World {
     fn wanted(&self, c: &CertInfo) -> bool { c.gost || !self.gost_only }
+
+    /// Удаляется: истёк или отзыв подтверждён (`revoked`).
+    fn dead(&self, c: &CertInfo) -> bool { c.expires() < self.now || self.revoked.contains(&c.thumbprint) }
+
+    /// Привязка ведёт на токен, флешку, HDIMAGE или ещё куда-то не на K и не в реестр.
+    pub fn foreign(&self, container: &str) -> bool { matches!(self.target(container), Target::Foreign) }
 
     fn target(&self, container: &str) -> Target {
         let c = container.to_lowercase();
@@ -147,20 +155,20 @@ impl World {
         })
     }
 
-    /// Можно удалять папку: истёк по самому сертификату, сертификат из header.key.
+    /// Можно удалять папку: сертификат из header.key истёк или отозван.
     fn deletable(&self, c: &Container) -> bool {
-        !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| self.wanted(ci)) && status(c, self.now, 0, false) == Status::Expired
+        !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| self.wanted(ci) && self.dead(ci))
     }
 
-    /// Действующий сертификат из хранилищ, привязанный к папке (продлённый на тот же ключ): папку не удаляем.
+    /// Действующий неотозванный сертификат из хранилищ, привязанный к папке (продлённый на тот же ключ): папку не удаляем.
     fn valid_link(&self, c: &Container) -> Option<&CertInfo> {
         self.stores.iter().flat_map(|(_, cs)| cs)
-            .find(|s| s.cert.expires() >= self.now && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c)))
+            .find(|s| !self.dead(&s.cert) && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c)))
             .map(|s| &s.cert)
     }
 
     fn reg_deletable(&self, r: &RegContainer) -> bool {
-        container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| self.wanted(ci) && ci.expires() < self.now)
+        container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| self.wanted(ci) && self.dead(ci))
     }
 }
 
@@ -208,7 +216,7 @@ pub fn plan_install(w: &World) -> Vec<Action> {
     let mut out = vec![];
     for (i, c) in w.containers.iter().enumerate() {
         let Some(ci) = &c.cert else { continue };
-        if c.cert_from_cer || c.name.is_empty() || !w.wanted(ci) || !matches!(status(c, w.now, 0, false), Status::Valid | Status::Soon) {
+        if c.cert_from_cer || c.name.is_empty() || !w.wanted(ci) || w.revoked.contains(&ci.thumbprint) || !matches!(status(c, w.now, 0, false), Status::Valid | Status::Soon) {
             continue;
         }
         if dups.get(&ci.thumbprint).is_some_and(|g| primary_of(&w.containers, g) != i) { continue; }
@@ -219,7 +227,26 @@ pub fn plan_install(w: &World) -> Vec<Action> {
     out
 }
 
-/// Правила «Откуда удаляем истёкший ключ». Порядок: Relink (пока старый контейнер цел),
+/// Кому проверять отзыв: неистёкшие сертификаты контейнеров K и сертификаты в хранилищах без папки на K
+/// (не на токене, флешке, HDIMAGE), каждый отпечаток один раз.
+pub fn revocation_candidates(w: &World) -> Vec<&CertInfo> {
+    let on_k: HashSet<[u8; 20]> = w.containers.iter().filter_map(|c| c.cert.as_ref()).map(|c| c.thumbprint).collect();
+    let stored = w.stores.iter().flat_map(|(_, cs)| cs)
+        .filter(|s| !on_k.contains(&s.cert.thumbprint) && s.prov.as_ref().is_some_and(|p| !w.foreign(&p.container)))
+        .map(|s| &s.cert);
+    let mut seen = HashSet::new();
+    w.containers.iter().filter_map(|c| c.cert.as_ref()).chain(stored)
+        .filter(|c| w.wanted(c) && c.expires() >= w.now && seen.insert(c.thumbprint)).collect()
+}
+
+/// Проверить отзыв у `revocation_candidates` и записать отозванные в `w.revoked`. `check(der)` — true только для
+/// подтверждённого отзыва (в тестах — подделка без сети).
+pub fn mark_revoked(w: &mut World, check: &mut dyn FnMut(&[u8]) -> bool) {
+    let hit: Vec<[u8; 20]> = revocation_candidates(w).into_iter().filter(|c| check(&c.der)).map(|c| c.thumbprint).collect();
+    w.revoked.extend(hit);
+}
+
+/// Правила «Откуда удаляем истёкший или отозванный ключ». Порядок: Relink (пока старый контейнер цел),
 /// DeleteStoreCert, DeleteDir, DeleteRegContainer.
 pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let doomed: Vec<bool> = w.containers.iter().map(|c| w.deletable(c)).collect();
@@ -236,7 +263,7 @@ pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> 
     for (loc, certs) in &w.stores {
         for s in certs {
             let ci = &s.cert;
-            if !w.wanted(ci) || ci.expires() >= w.now || !(ci.gost || thumbs.contains(&ci.thumbprint)) { continue; }
+            if !w.wanted(ci) || !w.dead(ci) || !(ci.gost || thumbs.contains(&ci.thumbprint)) { continue; }
             let Some(p) = &s.prov else { continue }; // без привязки — не наш
             let t = w.target(&p.container);
             if survives(&t) { continue; }
@@ -351,6 +378,7 @@ pub fn describe(w: &World, a: &[Action]) -> String {
     keys.iter().map(|k| {
         let acts: Vec<&Action> = a.iter().filter(|x| group_key(w, x) == *k).collect();
         let head = match (&k.1, cert_by_thumb(w, &k.0)) {
+            (None, Some(ci)) if w.revoked.contains(&ci.thumbprint) => format!("{}, отозван", owner(ci)),
             (None, Some(ci)) => owner(ci),
             (None, None) => format!("Сертификат {}…", &hex(&k.0)[..8]),
             (Some(p), _) => format!("Без сертификата: {}", p.display()),
@@ -468,13 +496,13 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
             Action::DeleteDir { dir } => delete_dir(w, dir, &failed),
             Action::DeleteStoreCert { loc, thumb } => {
                 let ok = w.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs)
-                    .any(|s| s.cert.thumbprint == *thumb && s.cert.expires() < w.now);
-                if !ok { Err("сертификат не истёк или его нет в списке — не удаляю".into()) }
+                    .any(|s| s.cert.thumbprint == *thumb && w.dead(&s.cert));
+                if !ok { Err("сертификат не истёк и не отозван или его нет в списке — не удаляю".into()) }
                 else if !backed.contains(loc) { Err("ветки нет в копии".into()) }
                 else { eff.store_remove(loc, thumb) }
             }
             Action::DeleteRegContainer { key_path } => {
-                if !w.reg.iter().any(|r| &r.key_path == key_path && w.reg_deletable(r)) { Err("контейнер не истёк или чужой путь — не удаляю".into()) }
+                if !w.reg.iter().any(|r| &r.key_path == key_path && w.reg_deletable(r)) { Err("контейнер не истёк и не отозван или чужой путь — не удаляю".into()) }
                 else if !backed.contains(key_path.as_str()) { Err("ветки нет в копии".into()) }
                 else { eff.reg_remove(key_path) }
             }
@@ -498,14 +526,14 @@ fn check_child(w: &World, dir: &Path) -> Result<(), String> {
 fn delete_dir(w: &World, dir: &Path, failed: &HashSet<String>) -> Result<(), String> {
     check_child(w, dir)?;
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
-    if !w.deletable(c) { return Err("ключ не истёк (или сертификат не из header.key) — не удаляю".into()); }
+    if !w.deletable(c) { return Err("ключ не истёк и не отозван (или сертификат не из header.key) — не удаляю".into()); }
     if let Some(v) = w.valid_link(c) { return Err(valid_link_text(dir, v)); }
     if failed.contains(&reader_fqcn(&w.root, &c.name).to_lowercase()) { return Err("пропущено: прошлый шаг этого контейнера не удался".into()); }
     // снимок мог устареть: перед удалением сверяем header.key на диске
     let thumb = c.cert.as_ref().map(|ci| ci.thumbprint);
     let fresh = fs::read(dir.join("header.key")).ok().and_then(|h| find_in_header(&h));
-    if !fresh.is_some_and(|f| Some(f.thumbprint) == thumb && f.expires() < w.now) {
-        return Err("header.key на диске не тот или ключ не истёк — не удаляю".into());
+    if !fresh.is_some_and(|f| Some(f.thumbprint) == thumb && w.dead(&f)) {
+        return Err("header.key на диске не тот или ключ не истёк и не отозван — не удаляю".into());
     }
     fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }

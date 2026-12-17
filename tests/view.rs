@@ -42,6 +42,7 @@ fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredC
         k_volume: None,
         profiles: vec![],
         incomplete: vec![],
+        revoked: Default::default(),
     }
 }
 
@@ -142,7 +143,7 @@ fn on_pc_and_leftovers_in_profiles() {
 #[test]
 fn filter_counts_and_membership() {
     let s = [Status::Valid, Status::Valid, Status::Soon, Status::Expired, Status::Revoked, Status::Incomplete, Status::Broken];
-    assert_eq!(filter_counts(&s), [7, 2, 1, 1, 1, 2]);
+    assert_eq!(filter_counts(&s, 4), [7, 2, 1, 1, 1, 2, 4]);
     assert!(Filter::Incomplete.has(Status::Broken));
     assert!(!Filter::Valid.has(Status::Soon));
     assert!(Filter::All.has(Status::Expired));
@@ -341,4 +342,108 @@ fn fresh_plan_differs_after_change() {
     assert_eq!(for_scope(&same, plan_delete_expired(&same, &mut |_| {}), &rescope(&old, &same, &Scope::One(0))), confirmed);
     let renewed = world(r, vec![cont(r, "e1", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 2)), true, false)], vec![]);
     assert_ne!(for_scope(&renewed, plan_delete_expired(&renewed, &mut |_| {}), &rescope(&old, &renewed, &Scope::One(0))), confirmed);
+}
+
+#[test]
+fn no_k_rows_once_per_cert_without_foreign_and_non_gost() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let on_k = cert(datetime!(2028-01-01 0:00 UTC), None, 1);
+    let (exp, rev, ok) = (cert(datetime!(2025-01-01 0:00 UTC), None, 2), cert(datetime!(2028-01-01 0:00 UTC), None, 3),
+        cert(datetime!(2028-01-01 0:00 UTC), None, 4));
+    let mut rsa = cert(datetime!(2025-01-01 0:00 UTC), None, 5);
+    rsa.gost = false;
+    let gone = reader_fqcn(r, "gone");
+    let w = World {
+        profiles: vec![rcf::profiles::Profile { sid: "S-1".into(), path: r.join("ivanov") }],
+        ..world(r, vec![cont(r, "a", Some(on_k.clone()), true, false)], vec![
+            ("S-1", vec![stored_at(&on_k, &gone), stored_at(&exp, &gone), stored_at(&rev, &gone), stored_at(&rsa, &gone),
+                         stored_at(&cert(datetime!(2025-01-01 0:00 UTC), None, 6), r"\\.\HDIMAGE\x")]),
+            ("S-2", vec![stored_at(&exp, &gone)]),
+            (LOCAL_MACHINE, vec![stored_at(&exp, &gone), stored_at(&ok, &gone)]),
+        ])
+    };
+    let n = no_k(&w);
+    let got: Vec<(u8, bool, Vec<String>)> = n.iter().map(|x| (x.cert.thumbprint[0], x.on_pc, x.profiles.clone())).collect();
+    assert_eq!(got, vec![
+        (2, true, vec!["ivanov".to_string(), "S-2".to_string()]),
+        (3, false, vec!["ivanov".to_string()]),
+        (4, true, vec![]),
+    ]);
+    let mut cache = RevCache::new();
+    cache.insert([3; 20], Revocation::Revoked);
+    let ax = Axis::for_containers(&w.containers, NOW);
+    let rows = no_k_rows(&w, &n, 30, &cache, &ax);
+    let st: Vec<(Status, &str)> = rows.iter().map(|r| (r.status, r.on_pc.as_str())).collect();
+    assert_eq!(st, vec![(Status::Expired, "да"), (Status::Revoked, "нет"), (Status::Valid, "да")]);
+    let d = no_k_details(&w, &n[0], 30, &cache);
+    assert_eq!(d.profiles_line, "Профили: 2 (ivanov, S-2)");
+    assert_eq!((d.on_pc.as_str(), d.no_k, d.status), ("да", true, Status::Expired));
+    assert_eq!(filter_counts(&[Status::Valid, Status::Expired], n.len())[6], 3);
+    assert!(!Filter::NoK.has(Status::Valid));
+}
+
+#[test]
+fn no_k_scope_narrows_delete_to_those_certs() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let e1 = cert(datetime!(2025-01-01 0:00 UTC), None, 1);
+    let gone = |c: &CertInfo| stored_at(c, &reader_fqcn(r, "gone"));
+    let (o1, o2) = (cert(datetime!(2025-01-01 0:00 UTC), None, 7), cert(datetime!(2028-01-01 0:00 UTC), None, 8));
+    let w = World {
+        revoked: [[8; 20]].into(),
+        ..world(r, vec![cont(r, "e1", Some(e1.clone()), true, false)],
+            vec![("S-1", vec![stored_at(&e1, &reader_fqcn(r, "e1-name")), gone(&o1), gone(&o2)])])
+    };
+    let plan = plan_delete_expired(&w, &mut |_| {});
+    assert_eq!(plan.len(), 4, "{plan:?}");
+    let s = Scope::NoK { thumbs: vec![[8; 20]], checked: true };
+    assert_eq!(for_scope(&w, plan.clone(), &s), vec![Action::DeleteStoreCert { loc: "S-1".into(), thumb: [8; 20] }]);
+    assert!(for_scope(&w, plan.clone(), &Scope::Shown(vec![0])).iter().all(|a| !matches!(a, Action::DeleteStoreCert { thumb, .. } if thumb[0] > 1)),
+        "сертификаты без папки на K — только в «все» или отмеченные");
+    assert_eq!(for_scope(&w, plan_rename(&w, &mut |_| {}), &s), vec![], "имена и установка их не касаются");
+    assert_eq!(rescope(&w, &w, &s), s);
+    assert_eq!(scope_line(&w, &s), "Область: сертификаты без папки на K — 1");
+    assert_eq!(footer_text(&s), "Выбрано 1");
+    assert_eq!(footer_text(&Scope::NoK { thumbs: vec![[7; 20], [8; 20]], checked: false }), "Ничего не отмечено — действие для показанных (2)");
+}
+
+#[test]
+fn key_short_only_when_shown_dates_differ() {
+    let same_day = cert(datetime!(2028-03-16 12:00 UTC), Some("20280316080000Z"), 1);
+    assert!(!key_short(&same_day), "ключ кончается за несколько часов в тот же день по UTC+3");
+    let earlier = cert(datetime!(2028-03-16 12:00 UTC), Some("20280315080000Z"), 1);
+    assert!(key_short(&earlier));
+    assert!(!key_short(&cert(datetime!(2028-03-16 12:00 UTC), None, 1)));
+}
+
+#[test]
+fn tidy_sections_on_world_without_deleted_folders() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let exp = cert(datetime!(2025-01-01 0:00 UTC), None, 1);
+    let ok = cert(datetime!(2028-01-01 0:00 UTC), None, 2);
+    let w = World {
+        k_volume: Some(r"FAT12\T_X".into()),
+        ..world(r, vec![cont(r, "e1", Some(exp), true, false), cont(r, "ok", Some(ok.clone()), true, false)],
+            vec![(LOCAL_MACHINE, vec![])])
+    };
+    let td = tidy(&w, &Scope::All, &mut |_| {});
+    assert_eq!(td.delete, vec![Action::DeleteDir { dir: r.join("e1") }]);
+    assert!(!td.rename_skipped);
+    // удаляемая папка не переименовывается и не ставится; остальное — как обычно
+    assert!(td.rename.iter().all(|a| matches!(a, Action::Rename { dir, .. } if *dir == r.join("ok"))) && td.rename.len() == 1, "{:?}", td.rename);
+    assert_eq!(td.install.len(), 1);
+    assert!(matches!(&td.install[0], Action::Install { thumb, .. } if *thumb == [2; 20]));
+    // отмечена только истёкшая — после удаления в области ничего
+    let one = tidy(&w, &Scope::Checked(vec![0]), &mut |_| {});
+    assert_eq!((one.delete.len(), one.rename.len(), one.install.len()), (1, 0, 0));
+    // неполный снимок — имена пропускаются (M1)
+    let inc = tidy(&World { incomplete: vec!["профиль".into()], ..w.clone() }, &Scope::All, &mut |_| {});
+    assert!(inc.rename.is_empty() && inc.rename_skipped);
+    // установка после переименования: тот же отпечаток, новое имя
+    let renamed = World { containers: vec![Container { name: "new-name".into(), ..cont(r, "new", Some(ok), true, false) }], ..w.clone() };
+    let inst = install_promised(&renamed, &td.install);
+    assert_eq!(inst, vec![Action::Install { thumb: [2; 20], fqcn: reader_fqcn(r, "new-name") }]);
+    assert_eq!(install_promised(&renamed, &[]), vec![]);
 }

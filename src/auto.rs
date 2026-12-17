@@ -1,8 +1,7 @@
 //! Авторежим из Планировщика: `--auto` (ежедневно). Задачи при входе нет: сертификаты стоят в
 //! «Локальном компьютере» и видны всем пользователям сразу.
-use crate::ops::{Action, Effects, World, execute_with, plan_delete_expired, plan_install, plan_rename};
+use crate::ops::{Action, Effects, World, execute_with, mark_revoked, plan_delete_expired, plan_install, plan_rename};
 use crate::settings::Settings;
-use crate::status::{Status, status};
 use crate::world::LoadError;
 use std::collections::HashSet;
 use std::path::Path;
@@ -33,7 +32,8 @@ fn done(what: &str, ok: bool, log: &mut dyn FnMut(&str)) -> i32 {
     if ok { 0 } else { 1 }
 }
 
-/// Обновление → скан → имена → установка всем → отзыв → удаление истёкших (если `auto_delete`).
+/// Обновление → скан → отзыв (`revoked(der)` — подтверждённый отзыв) → имена → установка всем (кроме отозванных)
+/// → удаление истёкших и отозванных (если `auto_delete`).
 /// Нет диска K — 0; любой не удавшийся шаг — 1. Сбой обновления только в журнал (без сети — норма).
 pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&str), revoked: &mut dyn FnMut(&[u8]) -> bool) -> i32 {
     if s.auto_update {
@@ -44,7 +44,14 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
         }
     }
     let mut ok = true;
-    let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
+    let mut w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
+    mark_revoked(&mut w, revoked);
+    let rev: HashSet<[u8; 20]> = w.revoked.clone();
+    for c in &w.containers {
+        if c.cert.as_ref().is_some_and(|ci| rev.contains(&ci.thumbprint)) { log(&format!("Отозван: {} ({})", c.folder, c.name)); }
+    }
+    // отпечатки при переименовании не меняются: набор переносится на перечитанные снимки
+    let get = |load: Load, ok: bool, log: &mut dyn FnMut(&str)| get(load, ok, log).map(|w| World { revoked: rev.clone(), ..w });
     if w.incomplete.is_empty() {
         let plan = plan_rename(&w, log);
         ok &= apply(&w, plan, "rename", eff, log);
@@ -58,22 +65,13 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
     } else {
         ok &= apply(&w, plan_install(&w), "install", eff, log);
     }
-    // отозванные только отмечаются: проверку может обмануть кэш CRL
-    let mut seen = HashSet::new();
-    for c in &w.containers {
-        let Some(ci) = &c.cert else { continue };
-        if (w.gost_only && !ci.gost) || !matches!(status(c, w.now, 0, false), Status::Valid | Status::Soon) { continue; }
-        if seen.insert(ci.thumbprint) && revoked(&ci.der) {
-            log(&format!("Отозван: {} ({}), не удаляю", c.folder, c.name));
-        }
-    }
     if s.auto_delete {
         let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
         if w.incomplete.is_empty() {
             ok &= apply(&w, plan_delete_expired(&w, log), "delete", eff, log);
         } else {
             // не видя всех хранилищ, нельзя решить, что безопасно удалять
-            log(&format!("Удаление истёкших пропущено: не прочитано — {}", w.incomplete.join(", ")));
+            log(&format!("Удаление истёкших и отозванных пропущено: не прочитано — {}", w.incomplete.join(", ")));
         }
     }
     done("ежедневно", ok, log)

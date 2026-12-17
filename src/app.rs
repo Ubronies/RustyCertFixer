@@ -3,7 +3,7 @@ use crate::{Details, KeyRow, MainWindow, YearMark};
 use rcf::archive::{self, ImportItem, TmpDir};
 use rcf::keytest::KeyTest;
 use rcf::ops::{self, Action, World};
-use rcf::revoke::{self, Revocation};
+use rcf::revoke;
 use rcf::settings::Settings;
 use rcf::status::Status;
 use rcf::token::TokenContainer;
@@ -61,6 +61,8 @@ type MakePlan = fn(&World, &[Action]) -> Vec<Action>;
 enum Pending {
     /// `make`, `scope`, `base` — чтобы перед выполнением собрать тот же план по свежему снимку и сверить с `plan`
     Exec { action: &'static str, label: &'static str, plan: Vec<Action>, make: MakePlan, scope: view::Scope, base: Arc<World> },
+    /// «Навести порядок…»: показанные разделы и область — шаги сверяются с ними по свежим снимкам
+    Tidy { tidy: view::Tidy, scope: view::Scope, base: Arc<World> },
     /// `tmp` удаляет распакованное, когда Pending выброшен (отмена, замена, закрытие окна) или импорт закончен
     Import { items: Vec<ImportItem>, tmp: TmpDir },
     Token { list: Vec<TokenContainer> },
@@ -88,6 +90,14 @@ struct State {
     filtered: bool,
     /// идёт меняющая работа: окно не закрывается
     mutating: bool,
+    /// сертификаты в хранилищах без папки на K (фильтр «Нет на K»)
+    no_k: Vec<view::NoK>,
+    /// включён фильтр «Нет на K»: `visible` — индексы `no_k`, флажки и выбор — по отпечатку
+    nok_mode: bool,
+    checked_nok: HashSet<[u8; 20]>,
+    current_nok: Option<[u8; 20]>,
+    /// идёт фоновая проверка отзыва
+    rev_checking: bool,
 }
 
 thread_local! {
@@ -101,6 +111,11 @@ fn rgb(c: u32) -> Color { Color::from_argb_encoded(0xFF00_0000 | c) }
 /// Область действия: отмеченные (флажки со строк, скрытых фильтром, `refresh` снимает), иначе показанные или все.
 fn scope(s: &State) -> view::Scope {
     let Some(w) = &s.world else { return view::Scope::Shown(vec![]) };
+    if s.nok_mode {
+        let shown = s.visible.iter().map(|&i| s.no_k[i].cert.thumbprint);
+        let checked = !s.checked_nok.is_empty();
+        return view::Scope::NoK { thumbs: shown.filter(|t| !checked || s.checked_nok.contains(t)).collect(), checked };
+    }
     let checked: Vec<usize> = (0..w.containers.len()).filter(|&i| s.checked.contains(&w.containers[i].dir)).collect();
     view::scope(checked, s.visible.clone(), s.filtered)
 }
@@ -123,8 +138,14 @@ fn key_row(r: &view::RowView, checked: bool) -> KeyRow {
 }
 
 fn details(s: &State) -> Details {
-    let (Some(w), Some(i)) = (&s.world, s.current) else { return Details::default() };
-    let d = view::details(w, i, s.settings.soon_days, &s.cache, &s.rename_plan);
+    let Some(w) = &s.world else { return Details::default() };
+    let d = if s.nok_mode {
+        let Some(n) = s.current_nok.and_then(|t| s.no_k.iter().find(|n| n.cert.thumbprint == t)) else { return Details::default() };
+        view::no_k_details(w, n, s.settings.soon_days, &s.cache)
+    } else {
+        let Some(i) = s.current else { return Details::default() };
+        view::details(w, i, s.settings.soon_days, &s.cache, &s.rename_plan)
+    };
     let rn = d.rename.clone().unwrap_or_default();
     Details {
         shown: true,
@@ -151,8 +172,10 @@ fn details(s: &State) -> Details {
         new_name: rn.new_name.into(),
         on_pc: d.on_pc.into(),
         in_profiles: d.in_profiles as i32,
+        profiles_line: d.profiles_line.into(),
+        no_k: d.no_k,
         has_cert: d.has_cert,
-        can_delete: d.status == Status::Expired,
+        can_delete: matches!(d.status, Status::Expired | Status::Revoked),
     }
 }
 
@@ -170,25 +193,45 @@ fn refresh(ui: &MainWindow) {
         let ax = Axis::for_containers(&w.containers, w.now);
         let rows = view::rows(&w, s.settings.soon_days, &s.cache, &ax);
         let statuses: Vec<Status> = rows.iter().map(|r| r.status).collect();
+        s.no_k = view::no_k(&w);
         let f = Filter::from_index(ui.get_filter().max(0) as usize);
         let q = ui.get_query();
-        s.visible = (0..rows.len()).filter(|&i| f.has(statuses[i]) && view::matches_query(&w.containers[i], &q)).collect();
+        s.nok_mode = f == Filter::NoK;
         s.filtered = f != Filter::All || !q.trim().is_empty();
         // отмеченное, но скрытое фильтром не должно незаметно попасть в действие
-        let shown: HashSet<&PathBuf> = s.visible.iter().map(|&i| &w.containers[i].dir).collect();
-        s.checked.retain(|d| shown.contains(d));
-        s.rows.set_vec(s.visible.iter().map(|&i| key_row(&rows[i], s.checked.contains(&w.containers[i].dir))).collect::<Vec<_>>());
-        ui.set_counts(ModelRc::new(VecModel::from(view::filter_counts(&statuses).map(|n| n as i32).to_vec())));
+        if s.nok_mode {
+            s.checked.clear();
+            s.current = None;
+            s.visible = (0..s.no_k.len()).filter(|&i| view::cert_matches(&s.no_k[i].cert, &q)).collect();
+            let shown: HashSet<[u8; 20]> = s.visible.iter().map(|&i| s.no_k[i].cert.thumbprint).collect();
+            s.checked_nok.retain(|t| shown.contains(t));
+            if s.current_nok.is_some_and(|t| !shown.contains(&t)) { s.current_nok = None; }
+            let nrows = view::no_k_rows(&w, &s.no_k, s.settings.soon_days, &s.cache, &ax);
+            s.rows.set_vec(s.visible.iter().map(|&i| key_row(&nrows[i], s.checked_nok.contains(&s.no_k[i].cert.thumbprint))).collect::<Vec<_>>());
+        } else {
+            s.checked_nok.clear();
+            s.current_nok = None;
+            s.visible = (0..rows.len()).filter(|&i| f.has(statuses[i]) && view::matches_query(&w.containers[i], &q)).collect();
+            let shown: HashSet<&PathBuf> = s.visible.iter().map(|&i| &w.containers[i].dir).collect();
+            s.checked.retain(|d| shown.contains(d));
+            s.rows.set_vec(s.visible.iter().map(|&i| key_row(&rows[i], s.checked.contains(&w.containers[i].dir))).collect::<Vec<_>>());
+        }
+        ui.set_counts(ModelRc::new(VecModel::from(view::filter_counts(&statuses, s.no_k.len()).map(|n| n as i32).to_vec())));
         ui.set_years(ModelRc::new(VecModel::from(ax.years().iter()
             .map(|y| YearMark { tick: y.tick, mid: y.mid, label: y.year.to_string().into() }).collect::<Vec<_>>())));
         ui.set_today(ax.frac(w.now));
-        let checked_rev = w.containers.iter().filter(|c| c.cert.as_ref().is_some_and(|ci| s.cache.contains_key(&ci.thumbprint))).count();
+        let checked_rev = ops::revocation_candidates(&w).iter().filter(|c| s.cache.contains_key(&c.thumbprint)).count();
         let mut sub = view::count_text(w.containers.len());
-        if checked_rev > 0 { sub += &format!(", отзыв проверен у {checked_rev}"); }
+        if s.rev_checking { sub += ", проверяю отзыв…"; } else if checked_rev > 0 { sub += &format!(", отзыв проверен у {checked_rev}"); }
         if !w.incomplete.is_empty() { sub += &format!(", не прочитано: {}", w.incomplete.join(", ")); }
         ui.set_subtitle(sub.into());
         if s.current.is_some_and(|c| c >= w.containers.len()) { s.current = None; }
-        ui.set_current(s.current.and_then(|c| s.visible.iter().position(|&v| v == c)).map_or(-1, |p| p as i32));
+        let cur = if s.nok_mode {
+            s.current_nok.and_then(|t| s.visible.iter().position(|&v| s.no_k[v].cert.thumbprint == t))
+        } else {
+            s.current.and_then(|c| s.visible.iter().position(|&v| v == c))
+        };
+        ui.set_current(cur.map_or(-1, |p| p as i32));
         ui.set_details(details(s));
         ui.set_selected_text(selected_text(s));
     });
@@ -199,7 +242,11 @@ fn wire_view(ui: &MainWindow) {
     ui.on_row_clicked(move |i| {
         let ui = weak.unwrap();
         with(|s| {
-            s.current = s.visible.get(i as usize).copied();
+            if s.nok_mode {
+                s.current_nok = s.visible.get(i as usize).map(|&j| s.no_k[j].cert.thumbprint);
+            } else {
+                s.current = s.visible.get(i as usize).copied();
+            }
             ui.set_current(i);
             ui.set_details(details(s));
         });
@@ -209,9 +256,17 @@ fn wire_view(ui: &MainWindow) {
         let ui = weak.unwrap();
         with(|s| {
             let (Some(w), Some(&c)) = (&s.world, s.visible.get(i as usize)) else { return };
-            let dir = w.containers[c].dir.clone();
-            let on = !s.checked.remove(&dir);
-            if on { s.checked.insert(dir); }
+            let on = if s.nok_mode {
+                let t = s.no_k[c].cert.thumbprint;
+                let on = !s.checked_nok.remove(&t);
+                if on { s.checked_nok.insert(t); }
+                on
+            } else {
+                let dir = w.containers[c].dir.clone();
+                let on = !s.checked.remove(&dir);
+                if on { s.checked.insert(dir); }
+                on
+            };
             if let Some(mut r) = s.rows.row_data(i as usize) {
                 r.checked = on;
                 s.rows.set_row_data(i as usize, r);
@@ -266,6 +321,40 @@ fn load_unlocked() -> Loaded {
     Ok((w, plan))
 }
 
+/// То же с отозванными из кэша окна: план удаления по свежему снимку должен их видеть.
+fn load_rev(rev: &HashSet<[u8; 20]>) -> Loaded {
+    load_unlocked().map(|(w, p)| (World { revoked: rev.clone(), ..w }, p))
+}
+
+/// Кэш отзыва → `World::revoked` текущего снимка.
+fn sync_revoked(s: &mut State) {
+    let set = view::revoked_set(&s.cache);
+    if let Some(w) = &s.world && w.revoked != set { s.world = Some(Arc::new(World { revoked: set, ..(**w).clone() })); }
+}
+
+/// Фоновая проверка отзыва у ещё не проверенных (контейнеры K и сертификаты без папки на K). Только читает сеть,
+/// мьютекс авторежима не нужен. Кончилась — проверяет появившихся за это время.
+fn start_revoke(ui: &MainWindow) {
+    let certs: Vec<([u8; 20], Vec<u8>)> = with(|s| {
+        let Some(w) = s.world.as_ref().filter(|_| !s.demo && !s.rev_checking) else { return vec![] };
+        ops::revocation_candidates(w).into_iter().filter(|c| !s.cache.contains_key(&c.thumbprint)).map(|c| (c.thumbprint, c.der.clone())).collect()
+    });
+    if certs.is_empty() { return; }
+    with(|s| s.rev_checking = true);
+    refresh(ui);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(|| certs.into_iter().map(|(t, der)| (t, revoke::check(&der, 15_000))).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let again = !res.is_empty(); // после сбоя по кругу не запускаем
+            with(|s| { s.cache.extend(res); s.rev_checking = false; sync_revoked(s); });
+            refresh(&ui);
+            if again { start_revoke(&ui); }
+        });
+    });
+}
+
 /// Чтение под мьютексом авторежима: кусты профилей не грузим, пока он работает. Занят — старый вид остаётся.
 fn load() -> Loaded {
     let _lock = rcf::auto::auto_lock(30_000).map_err(|e| LoadError::Other(match e {
@@ -286,6 +375,7 @@ fn apply_load(ui: &MainWindow, r: Loaded) {
                 s.current = cur.and_then(|d| w.containers.iter().position(|c| c.dir == d));
                 s.world = Some(Arc::new(w));
                 s.rename_plan = plan;
+                sync_revoked(s);
             });
             ui.set_no_k(false);
             None
@@ -302,6 +392,7 @@ fn apply_load(ui: &MainWindow, r: Loaded) {
         Some(e) => show(ui, &e, e != LOAD_BUSY),
         None => show(ui, rcf::applog::recent(1).last().map_or("", |l| l.as_str()), false),
     }
+    start_revoke(ui);
 }
 
 fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и хранилища пользователей…", false, load, apply_load); }
@@ -311,12 +402,13 @@ fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и храни�
 /// изменились, ничего не делалось. После работы снимок перечитывается.
 fn mutate(ui: &MainWindow, busy: &str, job: impl FnOnce(&World, &[Action]) -> Option<Result<String, String>> + Send + 'static) {
     if with(|s| s.world.is_none()) { return; }
+    let rev = with(|s| view::revoked_set(&s.cache));
     spawn(ui, busy, true, move || {
         let lock = match lock() { Ok(l) => l, Err(e) => return (Err(e), None) };
-        let (w, rp) = match load_unlocked() { Ok(f) => f, Err(e) => return (Err(e.to_string()), Some(Err(e))) };
+        let (w, rp) = match load_rev(&rev) { Ok(f) => f, Err(e) => return (Err(e.to_string()), Some(Err(e))) };
         let (r, reloaded) = match job(&w, &rp) {
             None => (Err(STALE.to_string()), Ok((w, rp))),
-            Some(r) => (r, load_unlocked()),
+            Some(r) => (r, load_rev(&rev)),
         };
         drop(lock);
         (r, Some(reloaded))
@@ -350,10 +442,10 @@ fn confirm(ui: &MainWindow, title: &str, body: &str, warn: &str, zip: &str, choi
 fn drop_off_thread(p: Pending) { std::thread::spawn(move || drop(p)); }
 
 /// План действия, сужённый до выбранных строк, — в подтверждение.
-fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, make: MakePlan, only: Option<usize>, empty: &str) {
+fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, make: MakePlan, only: Option<view::Scope>, empty: &str) {
     let Some((w, plan, sc, area)) = with(|s| {
         let w = s.world.clone()?;
-        let sc = only.map_or_else(|| scope(s), view::Scope::One);
+        let sc = only.unwrap_or_else(|| scope(s));
         let p = view::for_scope(&w, make(&w, &s.rename_plan), &sc);
         let area = view::scope_line(&w, &sc);
         Some((w, p, sc, area))
@@ -372,7 +464,85 @@ fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, make: Ma
         Pending::Exec { action, label, plan, make, scope: sc, base: w.clone() });
 }
 
+fn tidy_section(w: &World, n: usize, title: &str, plan: &[Action], empty: &str) -> String {
+    if plan.is_empty() { return format!("{n}. {title}: {empty}"); }
+    format!("{n}. {title}: {}\n\n{}", view::plural(plan.len(), "действие", "действия", "действий"), ops::describe(w, plan))
+}
+
+/// «Навести порядок…»: одно подтверждение с тремя разделами для текущей области.
+fn ask_tidy(ui: &MainWindow) {
+    let Some((w, td, sc)) = with(|s| { let w = s.world.clone()?; let sc = scope(s); Some((w.clone(), view::tidy(&w, &sc, &mut log), sc)) }) else { return };
+    let area = view::scope_line(&w, &sc);
+    if td.delete.is_empty() && td.rename.is_empty() && td.install.is_empty() {
+        if td.rename_skipped {
+            return confirm(ui, "Навести порядок", &area, &format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", ")),
+                "", vec![], "", Pending::Info { _tmp: None });
+        }
+        return show(ui, &format!("Всё уже в порядке. {area}"), false);
+    }
+    let rename_empty = if td.rename_skipped { "пропущено — не все хранилища прочитаны" } else { "имена уже в порядке" };
+    let body = [
+        area.clone(),
+        tidy_section(&w, 1, "Удалить истёкшие и отозванные", &td.delete, "удалять нечего"),
+        tidy_section(&w, 2, "Привести имена", &td.rename, rename_empty),
+        tidy_section(&w, 3, "Установить на ПК", &td.install, "всё уже установлено"),
+    ].join("\n\n");
+    let mut warn = vec![];
+    if td.rename_skipped { warn.push(format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", "))); }
+    else if !w.incomplete.is_empty() && !td.delete.is_empty() {
+        warn.push(format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", ")));
+    }
+    let zip = format!("по копии на каждый шаг в {}", w.root.join("_RCF").join("backup").display());
+    confirm(ui, "Навести порядок", &body, &warn.join(" "), &zip, vec![], "Выполнить", Pending::Tidy { tidy: td, scope: sc, base: w });
+}
+
+/// Шаги «Навести порядок…» под мьютексом: удаление → перечитать, сверить и привести имена → перечитать и установить.
+/// None — первый шаг уже не совпал с показанным, ничего не делалось.
+fn run_tidy(w: &World, td: &view::Tidy, scope: &view::Scope, base: &World, rev: &HashSet<[u8; 20]>) -> Option<Result<String, String>> {
+    let fresh = view::tidy(w, &view::rescope(base, w, scope), &mut log);
+    if fresh.delete != td.delete { return None; }
+    let mut done: Vec<&str> = vec![];
+    let mut zips: Vec<PathBuf> = vec![];
+    let sum = |done: &[&str], zips: &[PathBuf]| {
+        let z: Vec<String> = zips.iter().map(|z| z.display().to_string()).collect();
+        format!("сделано: {}; копии: {}", if done.is_empty() { "ничего".into() } else { done.join(", ") }, if z.is_empty() { "нет".into() } else { z.join(", ") })
+    };
+    let stop = |step: &str, e: String, done: &[&str], zips: &[PathBuf]| Some(Err(format!("Остановлено на шаге «{step}»: {e}. {}", sum(done, zips))));
+    if !td.delete.is_empty() {
+        match ops::execute(w, &td.delete, "delete-expired", &mut log) {
+            Ok(z) => { zips.push(z); done.push("удаление"); }
+            Err(e) => return stop("удаление", e, &done, &zips),
+        }
+    }
+    if !td.rename.is_empty() {
+        let (w2, rp) = match load_rev(rev) { Ok(x) => x, Err(e) => return stop("имена", e.to_string(), &done, &zips) };
+        if !w2.incomplete.is_empty() { return stop("имена", RENAME_INCOMPLETE.into(), &done, &zips); }
+        if view::for_scope(&w2, rp, &view::rescope(base, &w2, scope)) != td.rename { return stop("имена", STALE.into(), &done, &zips); }
+        match ops::execute(&w2, &td.rename, "rename", &mut log) {
+            Ok(z) => { zips.push(z); done.push("имена"); }
+            Err(e) => return stop("имена", e, &done, &zips),
+        }
+    }
+    if !td.install.is_empty() {
+        let (w3, _) = match load_rev(rev) { Ok(x) => x, Err(e) => return stop("установка", e.to_string(), &done, &zips) };
+        let plan = view::install_promised(&w3, &td.install);
+        if !plan.is_empty() {
+            match ops::execute(&w3, &plan, "install", &mut log) {
+                Ok(z) => { zips.push(z); done.push("установка"); }
+                Err(e) => return stop("установка", e, &done, &zips),
+            }
+        }
+    }
+    Some(Ok(format!("Готово: {}", sum(&done, &zips))))
+}
+
 fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
+
+/// Сертификат выбранной строки: контейнера или «Нет на K».
+fn current_cert(s: &State) -> Option<rcf::cert::CertInfo> {
+    if s.nok_mode { return s.current_nok.and_then(|t| s.no_k.iter().find(|n| n.cert.thumbprint == t)).map(|n| n.cert.clone()); }
+    current_container(s).and_then(|(w, i)| w.containers[i].cert.clone())
+}
 
 fn explorer(arg: &str) {
     use std::os::windows::process::CommandExt;
@@ -435,41 +605,23 @@ fn wire_actions(ui: &MainWindow) {
     ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить на ПК", |w, _| ops::plan_install(w), None,
         "Все действующие сертификаты уже установлены"));
     let weak = ui.as_weak();
-    ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие", |w, _| ops::plan_delete_expired(w, &mut log), None,
-        "Истёкших среди выбранных нет"));
+    ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие и отозванные",
+        |w, _| ops::plan_delete_expired(w, &mut log), None, "Истёкших и отозванных среди выбранных нет"));
+    let weak = ui.as_weak();
+    ui.on_act_tidy(move || ask_tidy(&weak.unwrap()));
     let weak = ui.as_weak();
     ui.on_delete_one(move || {
-        let Some(cur) = with(|s| s.current) else { return };
-        ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w, &mut log), Some(cur),
-            "Удалять нечего: удаляются только истёкшие ключи с сертификатом в контейнере");
-    });
-
-    let weak = ui.as_weak();
-    ui.on_act_revoke(move || {
-        let ui = weak.unwrap();
-        let mut certs: Vec<([u8; 20], Vec<u8>)> = with(|s| {
-            let Some(w) = &s.world else { return vec![] };
-            view::scope_indices(w, &scope(s)).iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| (c.thumbprint, c.der.clone())).collect()
-        });
-        certs.sort();
-        certs.dedup_by(|a, b| a.0 == b.0);
-        if certs.is_empty() { return show(&ui, "Нет сертификатов для проверки", false); }
-        spawn(&ui, &format!("Проверяю отзыв: {} серт.…", certs.len()), false, move || {
-            certs.into_iter().map(|(t, der)| (t, revoke::check(&der, 15_000))).collect::<Vec<_>>()
-        }, |ui, res| {
-            let revoked = res.iter().filter(|r| r.1 == Revocation::Revoked).count();
-            let unknown = res.iter().filter(|r| matches!(r.1, Revocation::Unknown(_))).count();
-            let n = res.len();
-            with(|s| s.cache.extend(res));
-            refresh(ui);
-            show(ui, &format!("Отзыв проверен: {n}, отозвано {revoked}, не удалось проверить {unknown}"), false);
-        });
+        let Some(sc) = with(|s| if s.nok_mode {
+            s.current_nok.map(|t| view::Scope::NoK { thumbs: vec![t], checked: true })
+        } else { s.current.map(view::Scope::One) }) else { return };
+        ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w, &mut log), Some(sc),
+            "Удалять нечего: удаляются только истёкшие и отозванные ключи с сертификатом в контейнере");
     });
 
     let weak = ui.as_weak();
     ui.on_copy_inn(move || {
         let ui = weak.unwrap();
-        let inn = with(|s| current_container(s).and_then(|(w, i)| w.containers[i].cert.as_ref()?.inn.clone()));
+        let inn = with(|s| current_cert(s)?.inn);
         if let Some(inn) = inn {
             match rcf::winsys::set_clipboard(&inn) { Ok(()) => show(&ui, "ИНН скопирован", false), Err(e) => show(&ui, &e, true) }
         }
@@ -477,7 +629,7 @@ fn wire_actions(ui: &MainWindow) {
     let weak = ui.as_weak();
     ui.on_copy_thumb(move || {
         let ui = weak.unwrap();
-        let t = with(|s| current_container(s).and_then(|(w, i)| w.containers[i].cert.as_ref().map(|c| view::thumb_hex(&c.thumbprint))));
+        let t = with(|s| current_cert(s).map(|c| view::thumb_hex(&c.thumbprint)));
         if let Some(t) = t {
             match rcf::winsys::set_clipboard(&t) { Ok(()) => show(&ui, "Отпечаток скопирован", false), Err(e) => show(&ui, &e, true) }
         }
@@ -562,6 +714,10 @@ fn wire_actions(ui: &MainWindow) {
                 if fresh != plan { return None; }
                 Some(ops::execute(w, &fresh, action, &mut log).map(|z| format!("Готово, копия: {}", z.display())))
             }),
+            Pending::Tidy { tidy, scope, base } => {
+                let rev = with(|s| view::revoked_set(&s.cache));
+                mutate(&ui, "Навожу порядок…", move |w, _| run_tidy(w, &tidy, &scope, &base, &rev));
+            }
             Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w, _| {
                 let _tmp = tmp; // распакованное удаляется, как только импорт закончен
                 let srcs: Vec<PathBuf> = items.iter().map(|i| i.src.clone()).collect();
@@ -661,6 +817,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
                 s.checked = [&w.containers[2], &w.containers[4], &w.containers[5]].iter().map(|c| c.dir.clone()).collect();
                 s.cache = cache;
                 s.world = Some(Arc::new(w));
+                sync_revoked(s);
             });
             ui.set_loading(false);
             ui.set_status_line(r"03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip".into());

@@ -49,6 +49,7 @@ fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredC
         k_volume: Some(VOL.into()),
         profiles: vec![],
         incomplete: vec![],
+        revoked: Default::default(),
     }
 }
 
@@ -658,4 +659,93 @@ fn execute_delete_dir_rechecks_valid_link() {
     assert!(execute_with(&w, &a, "delete", &mut |s| log.push(s.to_string()), &mut Fake::new(r)).is_err());
     assert!(r.join("abcd.000").is_dir());
     assert!(log.iter().any(|l| l.contains("действующий сертификат")), "{log:?}");
+}
+
+fn revoked(w: World, t: &[u8]) -> World { World { revoked: t.iter().map(|&b| [b; 20]).collect(), ..w } }
+
+#[test]
+fn revoked_on_k_deletes_dir_and_store_certs() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![cont(r, "rev.000", "rev", Some(cert(VALID, 3)), true, false)], vec![
+        (S1, vec![stored(cert(VALID, 3), &uniq("rev.000"))]),
+        (LOCAL_MACHINE, vec![stored(cert(VALID, 3), &reader_fqcn(r, "rev"))]),
+    ]);
+    // отзыв не подтверждён (Good/Unknown) — ничего
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![]);
+    assert_eq!(plan_install(&revoked(w.clone(), &[3])), vec![], "отозванный не ставим");
+    assert_eq!(plan_delete_expired(&revoked(w, &[3]), &mut |_| {}), vec![
+        Action::DeleteStoreCert { loc: S1.into(), thumb: [3; 20] },
+        Action::DeleteStoreCert { loc: LOCAL_MACHINE.into(), thumb: [3; 20] },
+        Action::DeleteDir { dir: r.join("rev.000") },
+    ]);
+}
+
+#[test]
+fn revoked_without_k_folder_and_foreign_untouched() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = revoked(world(r, vec![], vec![(S1, vec![
+        stored(cert(VALID, 4), &reader_fqcn(r, "gone")),
+        stored(cert(VALID, 5), r"\\.\Aktiv Rutoken lite 0\x"),
+        stored(cert(VALID, 6), r"\\.\HDIMAGE\x"),
+    ])]), &[4, 5, 6]);
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![Action::DeleteStoreCert { loc: S1.into(), thumb: [4; 20] }]);
+}
+
+#[test]
+fn revoked_folder_kept_when_valid_unrevoked_cert_links_to_it() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![cont(r, "rev.000", "rev", Some(cert(VALID, 3)), true, false)], vec![(S1, vec![
+        stored(cert(VALID, 3), &uniq("rev.000")),
+        stored(cert(VALID, 7), &uniq("rev.000")), // продлённый на тот же ключ
+    ])]);
+    let mut log = vec![];
+    assert_eq!(plan_delete_expired(&revoked(w.clone(), &[3]), &mut |s| log.push(s.to_string())),
+        vec![Action::DeleteStoreCert { loc: S1.into(), thumb: [3; 20] }]);
+    assert!(log.iter().any(|l| l.contains("rev.000")), "{log:?}");
+    // продлённый тоже отозван — папку можно
+    assert_eq!(plan_delete_expired(&revoked(w, &[3, 7]), &mut |_| {}).len(), 3);
+}
+
+#[test]
+fn execute_deletes_revoked_only_when_in_set() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: VALID, ..Spec::default() });
+    let ci = parse_der(&der).unwrap();
+    let w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), &uniq("abcd.000"))])]);
+    let rw = World { revoked: [ci.thumbprint].into(), ..w.clone() };
+    let a = plan_delete_expired(&rw, &mut |_| {});
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(describe(&rw, &a).lines().next().unwrap().contains("отозван"), "{}", describe(&rw, &a));
+    // без отпечатка в наборе перепроверка не пропускает
+    assert!(execute_with(&w, &a, "delete", &mut |_| {}, &mut Fake::new(r)).is_err());
+    assert!(r.join("abcd.000").is_dir());
+    let mut fake = Fake::new(r);
+    execute_with(&rw, &a, "delete", &mut |_| {}, &mut fake).unwrap();
+    assert!(!r.join("abcd.000").exists());
+    assert_eq!(fake.mutations(), vec![&format!("remove {S1} {:02X}", ci.thumbprint[0])]);
+}
+
+#[test]
+fn revocation_candidates_skip_expired_foreign_and_duplicates() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "a.000", "a", Some(cert(VALID, 1)), true, false),
+        cont(r, "b.000", "b", Some(cert(EXPIRED, 2)), true, false),
+    ], vec![
+        (S1, vec![stored(cert(VALID, 1), &uniq("a.000")), stored(cert(VALID, 4), &reader_fqcn(r, "gone")),
+                  stored(cert(VALID, 5), r"\\.\HDIMAGE\x")]),
+        (LOCAL_MACHINE, vec![stored(cert(VALID, 4), &reader_fqcn(r, "gone"))]),
+    ]);
+    let got: Vec<u8> = revocation_candidates(&w).iter().map(|c| c.thumbprint[0]).collect();
+    assert_eq!(got, vec![1, 4]);
+    let mut w = w;
+    let mut asked = vec![];
+    mark_revoked(&mut w, &mut |der| { asked.push(der.len()); asked.len() == 2 });
+    assert_eq!(asked.len(), 2);
+    assert_eq!(w.revoked, [[4u8; 20]].into());
 }

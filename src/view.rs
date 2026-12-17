@@ -3,18 +3,24 @@ use crate::cert::{CertInfo, KeyAlg};
 use crate::container::Container;
 use crate::ops::{Action, LOCAL_MACHINE, World};
 use crate::revoke::Revocation;
-use crate::status::{Status, status};
+use crate::status::{Status, cert_status, status};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use time::{Date, Month, OffsetDateTime};
 
-/// Результаты «Проверить отзыв» за сеанс окна, по отпечатку.
+/// Результаты проверки отзыва за сеанс окна, по отпечатку.
 pub type RevCache = HashMap<[u8; 20], Revocation>;
+
+fn is_revoked(cache: &RevCache, ci: &CertInfo) -> bool { cache.get(&ci.thumbprint) == Some(&Revocation::Revoked) }
 
 /// Отозванным считается только подтверждённый отзыв; «не проверен» статус не меняет.
 pub fn key_status(c: &Container, now: OffsetDateTime, soon_days: i64, cache: &RevCache) -> Status {
-    let revoked = c.cert.as_ref().is_some_and(|ci| cache.get(&ci.thumbprint) == Some(&Revocation::Revoked));
-    status(c, now, soon_days, revoked)
+    status(c, now, soon_days, c.cert.as_ref().is_some_and(|ci| is_revoked(cache, ci)))
+}
+
+/// Подтверждённо отозванные из кэша — в `World::revoked`.
+pub fn revoked_set(cache: &RevCache) -> HashSet<[u8; 20]> {
+    cache.iter().filter(|(_, r)| **r == Revocation::Revoked).map(|(t, _)| *t).collect()
 }
 
 pub fn status_label(s: Status) -> &'static str {
@@ -99,6 +105,9 @@ impl Axis {
 /// Полоса от начала действия до реального срока.
 pub fn bar(ax: &Axis, c: &CertInfo) -> (f32, f32) { (ax.frac(c.not_before), ax.frac(c.expires())) }
 
+/// Ключ кончается раньше сертификата — так, что видно по датам (UTC+3): разница в часы того же дня не в счёт.
+pub fn key_short(c: &CertInfo) -> bool { c.key_not_after.is_some_and(|k| k < c.not_after && date(k) != date(c.not_after)) }
+
 /// Конец штриховки: срок сертификата, если ключ кончается раньше.
 pub fn ghost_end(ax: &Axis, c: &CertInfo) -> Option<f32> {
     c.key_not_after.is_some_and(|k| k < c.not_after).then(|| ax.frac(c.not_after))
@@ -119,10 +128,10 @@ pub fn in_profiles(w: &World, thumb: &[u8; 20]) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter { All, Valid, Soon, Expired, Revoked, Incomplete }
+pub enum Filter { All, Valid, Soon, Expired, Revoked, Incomplete, NoK }
 
 impl Filter {
-    pub const ALL: [Filter; 6] = [Filter::All, Filter::Valid, Filter::Soon, Filter::Expired, Filter::Revoked, Filter::Incomplete];
+    pub const ALL: [Filter; 7] = [Filter::All, Filter::Valid, Filter::Soon, Filter::Expired, Filter::Revoked, Filter::Incomplete, Filter::NoK];
 
     pub fn from_index(i: usize) -> Filter { Self::ALL.get(i).copied().unwrap_or(Filter::All) }
 
@@ -134,20 +143,25 @@ impl Filter {
             Filter::Expired => s == Status::Expired,
             Filter::Revoked => s == Status::Revoked,
             Filter::Incomplete => matches!(s, Status::Incomplete | Status::Broken),
+            // строки «Нет на K» — не контейнеры, у них свой список (`no_k`)
+            Filter::NoK => false,
         }
     }
 }
 
-/// Количества в порядке `Filter::ALL`.
-pub fn filter_counts(ss: &[Status]) -> [usize; 6] {
-    Filter::ALL.map(|f| ss.iter().filter(|s| f.has(**s)).count())
+/// Количества в порядке `Filter::ALL`; `no_k` — число строк «Нет на K».
+pub fn filter_counts(ss: &[Status], no_k: usize) -> [usize; 7] {
+    Filter::ALL.map(|f| if f == Filter::NoK { no_k } else { ss.iter().filter(|s| f.has(**s)).count() })
 }
 
 /// Поиск по ФИО, организации и ИНН (физлица и ЮЛ), без учёта регистра.
 pub fn matches_query(c: &Container, q: &str) -> bool {
+    if q.trim().is_empty() { return true; }
+    c.cert.as_ref().is_some_and(|ci| cert_matches(ci, q))
+}
+
+pub fn cert_matches(ci: &CertInfo, q: &str) -> bool {
     let q = q.trim().to_lowercase();
-    if q.is_empty() { return true; }
-    let Some(ci) = &c.cert else { return false };
     let fio = format!("{} {}", ci.surname.as_deref().unwrap_or(""), ci.given.as_deref().unwrap_or(""));
     [Some(ci.cn.as_str()), Some(fio.as_str()), ci.org.as_deref(), ci.inn.as_deref(), ci.inn_le.as_deref(), ci.snils.as_deref()]
         .into_iter().flatten().any(|f| f.to_lowercase().contains(&q))
@@ -194,6 +208,8 @@ pub enum Scope {
     One(usize),
     /// ничего не отмечено и показано всё: план целиком
     All,
+    /// фильтр «Нет на K»: отмеченные (`checked`) или показанные сертификаты без папки на K — только их удаление
+    NoK { thumbs: Vec<[u8; 20]>, checked: bool },
 }
 
 /// `checked` — отмеченные (окно снимает флажки со скрытых фильтром строк), `filtered` — включён фильтр или поиск.
@@ -206,6 +222,7 @@ pub fn scope_indices(w: &World, s: &Scope) -> Vec<usize> {
         Scope::Checked(v) | Scope::Shown(v) => v.clone(),
         Scope::One(i) => vec![*i],
         Scope::All => (0..w.containers.len()).collect(),
+        Scope::NoK { .. } => vec![],
     }
 }
 
@@ -218,7 +235,7 @@ pub fn rescope(old: &World, new: &World, s: &Scope) -> Scope {
         Scope::Checked(v) => Scope::Checked(map(v)),
         Scope::Shown(v) => Scope::Shown(map(v)),
         Scope::One(i) => match map(&[*i])[..] { [j] => Scope::One(j), _ => Scope::Shown(vec![]) },
-        Scope::All => Scope::All,
+        Scope::All | Scope::NoK { .. } => s.clone(),
     }
 }
 
@@ -229,6 +246,7 @@ pub fn scope_line(w: &World, s: &Scope) -> String {
         Scope::Shown(v) => format!("Область: показанные по фильтру — {}", v.len()),
         Scope::One(i) => format!("Область: ключ {}", w.containers.get(*i).map_or("", |c| c.folder.as_str())),
         Scope::All => "Область: все ключи, включая сертификаты без папки на K".into(),
+        Scope::NoK { thumbs, .. } => format!("Область: сертификаты без папки на K — {}", thumbs.len()),
     }
 }
 
@@ -236,6 +254,8 @@ pub fn scope_line(w: &World, s: &Scope) -> String {
 pub fn footer_text(s: &Scope) -> String {
     match s {
         Scope::Checked(v) => format!("Выбрано {}", v.len()),
+        Scope::NoK { thumbs: v, checked: true } => format!("Выбрано {}", v.len()),
+        Scope::NoK { thumbs: v, .. } => format!("Ничего не отмечено — действие для показанных ({})", v.len()),
         Scope::One(_) => "Выбрано 1".into(),
         Scope::Shown(v) => format!("Ничего не отмечено — действие для показанных ({})", v.len()),
         Scope::All => "Ничего не отмечено — действие для всех".into(),
@@ -246,6 +266,9 @@ pub fn footer_text(s: &Scope) -> String {
 /// (сертификаты без папки на K, контейнеры в реестре без пары на K); остальное — по папке и отпечатку строк.
 pub fn for_scope(w: &World, plan: Vec<Action>, s: &Scope) -> Vec<Action> {
     if *s == Scope::All { return plan; }
+    if let Scope::NoK { thumbs, .. } = s {
+        return plan.into_iter().filter(|a| matches!(a, Action::DeleteStoreCert { thumb, .. } if thumbs.contains(thumb))).collect();
+    }
     let sel: Vec<usize> = scope_indices(w, s).into_iter().filter(|&i| i < w.containers.len()).collect();
     let dirs: HashSet<&PathBuf> = sel.iter().map(|&i| &w.containers[i].dir).collect();
     let thumbs: HashSet<[u8; 20]> = sel.iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| c.thumbprint).collect();
@@ -255,6 +278,33 @@ pub fn for_scope(w: &World, plan: Vec<Action>, s: &Scope) -> Vec<Action> {
         Action::DeleteRegContainer { key_path } => w.reg.iter()
             .any(|r| &r.key_path == key_path && r.cert.as_ref().is_some_and(|c| thumbs.contains(&c.thumbprint))),
     }).collect()
+}
+
+/// «Навести порядок…»: три раздела для одной области. Имена и установка считаются на снимке без удаляемых папок.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tidy {
+    pub delete: Vec<Action>,
+    pub rename: Vec<Action>,
+    pub install: Vec<Action>,
+    /// снимок неполный: имена не приводятся (M1)
+    pub rename_skipped: bool,
+}
+
+pub fn tidy(w: &World, s: &Scope, log: &mut dyn FnMut(&str)) -> Tidy {
+    let delete = for_scope(w, crate::ops::plan_delete_expired(w, log), s);
+    let gone: HashSet<&PathBuf> = delete.iter().filter_map(|a| match a { Action::DeleteDir { dir } => Some(dir), _ => None }).collect();
+    let after = World { containers: w.containers.iter().filter(|c| !gone.contains(&c.dir)).cloned().collect(), ..w.clone() };
+    let s2 = rescope(w, &after, s);
+    let rename_skipped = !w.incomplete.is_empty();
+    let rename = if rename_skipped { vec![] } else { for_scope(&after, crate::ops::plan_rename(&after, log), &s2) };
+    let install = for_scope(&after, crate::ops::plan_install(&after), &s2);
+    Tidy { delete, rename, install, rename_skipped }
+}
+
+/// Установка после имён: те же отпечатки, что показаны в подтверждении, но по свежему снимку (имена уже новые).
+pub fn install_promised(w: &World, shown: &[Action]) -> Vec<Action> {
+    let want: HashSet<[u8; 20]> = shown.iter().filter_map(|a| match a { Action::Install { thumb, .. } => Some(*thumb), _ => None }).collect();
+    crate::ops::plan_install(w).into_iter().filter(|a| matches!(a, Action::Install { thumb, .. } if want.contains(thumb))).collect()
 }
 
 pub fn thumb_hex(t: &[u8; 20]) -> String { t.iter().map(|b| format!("{b:02X}")).collect() }
@@ -301,9 +351,12 @@ pub struct RowView {
 
 /// Заголовок и подпись: человек и организация, или организация и человек, если сертификат на ЮЛ.
 fn who(c: &Container) -> (String, String) {
-    let Some(ci) = &c.cert else { return (c.folder.clone(), "сертификат не прочитан".into()) };
+    match &c.cert { Some(ci) => cert_who(ci, &c.folder), None => (c.folder.clone(), "сертификат не прочитан".into()) }
+}
+
+fn cert_who(ci: &CertInfo, folder: &str) -> (String, String) {
     let fio = format!("{} {}", ci.surname.as_deref().unwrap_or(""), ci.given.as_deref().unwrap_or("")).trim().to_string();
-    let title = if ci.cn.is_empty() { c.folder.clone() } else { ci.cn.clone() };
+    let title = if ci.cn.is_empty() { folder.to_string() } else { ci.cn.clone() };
     let sub = match ci.org.as_deref() {
         Some(o) if o != title => o.to_string(),
         _ if !fio.is_empty() && fio != title => fio,
@@ -331,6 +384,69 @@ pub fn rows(w: &World, soon_days: i64, cache: &RevCache, ax: &Axis) -> Vec<RowVi
     }).collect()
 }
 
+/// Строка фильтра «Нет на K»: сертификат в хранилищах без контейнера на K.
+pub struct NoK {
+    pub cert: CertInfo,
+    pub on_pc: bool,
+    /// пользователи (папка профиля, иначе SID), у которых он стоит
+    pub profiles: Vec<String>,
+}
+
+/// ГОСТ-сертификаты в «Личном» компьютера и профилей, у которых нет папки на K (по отпечатку); привязанные к
+/// токену, флешке, HDIMAGE и без привязки — не наши. Каждый отпечаток один раз.
+pub fn no_k(w: &World) -> Vec<NoK> {
+    let on_k: HashSet<[u8; 20]> = w.containers.iter().filter_map(|c| c.cert.as_ref()).map(|c| c.thumbprint).collect();
+    let mut out: Vec<NoK> = vec![];
+    for (loc, certs) in &w.stores {
+        for s in certs {
+            let ci = &s.cert;
+            if !ci.gost || on_k.contains(&ci.thumbprint) || !s.prov.as_ref().is_some_and(|p| !w.foreign(&p.container)) { continue; }
+            let i = match out.iter().position(|n| n.cert.thumbprint == ci.thumbprint) {
+                Some(i) => i,
+                None => { out.push(NoK { cert: ci.clone(), on_pc: false, profiles: vec![] }); out.len() - 1 }
+            };
+            let user = w.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).and_then(|p| p.path.file_name())
+                .map_or_else(|| loc.clone(), |n| n.to_string_lossy().into_owned());
+            let n = &mut out[i];
+            if loc == LOCAL_MACHINE { n.on_pc = true; } else if !n.profiles.contains(&user) { n.profiles.push(user); }
+        }
+    }
+    out
+}
+
+pub fn no_k_rows(w: &World, items: &[NoK], soon_days: i64, cache: &RevCache, ax: &Axis) -> Vec<RowView> {
+    items.iter().map(|n| {
+        let ci = &n.cert;
+        let (title, subtitle) = cert_who(ci, "");
+        let s = cert_status(ci, w.now, soon_days, is_revoked(cache, ci));
+        RowView {
+            folder: String::new(),
+            title,
+            subtitle,
+            status: s,
+            bar: bar(ax, ci),
+            ghost_end: ghost_end(ax, ci),
+            until: date(ci.expires()),
+            note: row_note(s, ci.expires(), w.now),
+            on_pc: on_pc_text(Some(n.on_pc)).into(),
+        }
+    }).collect()
+}
+
+/// Карточка сертификата «Нет на K»: поля сертификата и где он установлен.
+pub fn no_k_details(w: &World, n: &NoK, soon_days: i64, cache: &RevCache) -> DetailsView {
+    let c = Container { dir: PathBuf::new(), folder: String::new(), name: String::new(), complete: true, cert: Some(n.cert.clone()), cert_from_cer: false };
+    let mut d = details_of(w, &c, cert_status(&n.cert, w.now, soon_days, is_revoked(cache, &n.cert)), cache, &[]);
+    d.source = "из хранилища, папки на K нет".into();
+    d.on_pc = on_pc_text(Some(n.on_pc)).into();
+    d.in_profiles = n.profiles.len();
+    let shown: Vec<&str> = n.profiles.iter().take(5).map(String::as_str).collect();
+    let more = if n.profiles.len() > 5 { format!(", … (+{})", n.profiles.len() - 5) } else { String::new() };
+    d.profiles_line = if n.profiles.is_empty() { String::new() } else { format!("Профили: {} ({}{more})", n.profiles.len(), shown.join(", ")) };
+    d.no_k = true;
+    d
+}
+
 /// Карточка справа.
 pub struct DetailsView {
     pub status: Status,
@@ -353,6 +469,10 @@ pub struct DetailsView {
     /// «да» / «нет» / «—» (хранилище компьютера не прочитано)
     pub on_pc: String,
     pub in_profiles: usize,
+    /// «Ещё в профилях: N» или для «Нет на K» — «Профили: N (имена)»; пусто — строки нет
+    pub profiles_line: String,
+    /// сертификат без папки на K: ключа нет, проверять и показывать на K нечего
+    pub no_k: bool,
     pub thumb: String,
     pub folder: String,
     pub has_cert: bool,
@@ -370,11 +490,15 @@ fn stamp(s: Status, ci: Option<&CertInfo>) -> String {
 
 pub fn details(w: &World, i: usize, soon_days: i64, cache: &RevCache, rename_plan: &[Action]) -> DetailsView {
     let c = &w.containers[i];
-    let s = key_status(c, w.now, soon_days, cache);
+    details_of(w, c, key_status(c, w.now, soon_days, cache), cache, rename_plan)
+}
+
+fn details_of(w: &World, c: &Container, s: Status, cache: &RevCache, rename_plan: &[Action]) -> DetailsView {
     let ci = c.cert.as_ref();
     let (name, org) = who(c);
     let opt = |v: Option<&String>| v.cloned().unwrap_or_else(|| "—".into());
-    let short = ci.is_some_and(|ci| ci.key_not_after.is_some_and(|k| k < ci.not_after));
+    let short = ci.is_some_and(key_short);
+    let in_profiles = ci.map_or(0, |c| in_profiles(w, &c.thumbprint));
     DetailsView {
         status: s,
         stamp: stamp(s, ci),
@@ -398,7 +522,9 @@ pub fn details(w: &World, i: usize, soon_days: i64, cache: &RevCache, rename_pla
         revocation: revocation_text(ci.and_then(|c| cache.get(&c.thumbprint))),
         rename: rename_preview(rename_plan, c),
         on_pc: on_pc_text(ci.and_then(|c| on_pc(w, &c.thumbprint))).into(),
-        in_profiles: ci.map_or(0, |c| in_profiles(w, &c.thumbprint)),
+        in_profiles,
+        profiles_line: if in_profiles > 0 { format!("Ещё в профилях: {in_profiles}") } else { String::new() },
+        no_k: false,
         thumb: ci.map_or(String::new(), |c| thumb_hex(&c.thumbprint)),
         folder: c.folder.clone(),
         has_cert: ci.is_some(),

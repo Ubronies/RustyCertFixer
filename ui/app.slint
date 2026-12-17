@@ -79,7 +79,7 @@ export component MainWindow inherits Window {
     // последняя строка журнала или результат; kind: 0 — обычный, 1 — идёт работа, 2 — ошибка
     in property <string> status-line;
     in property <int> status-kind;
-    in property <[int]> counts: [0, 0, 0, 0, 0, 0];
+    in property <[int]> counts: [0, 0, 0, 0, 0, 0, 0];
     in-out property <int> filter;
     in-out property <string> query;
     in property <[KeyRow]> rows;
@@ -118,7 +118,7 @@ export component MainWindow inherits Window {
     callback add-token();
     callback act-rename();
     callback act-install();
-    callback act-revoke();
+    callback act-tidy();
     callback act-delete-expired();
     callback copy-inn();
     callback copy-thumb();
@@ -190,6 +190,7 @@ export component MainWindow inherits Window {
                 VerticalLayout { alignment: center; Chip { text: "Истекли"; enabled: !root.dialog-open; count: root.counts[3]; dot: Theme.dead; on: root.filter == 3; clicked => { root.filter = 3; root.filter-changed(); } } }
                 if root.counts[4] > 0 || root.filter == 4: VerticalLayout { alignment: center; Chip { text: "Отозваны"; enabled: !root.dialog-open; count: root.counts[4]; dot: Theme.dead; on: root.filter == 4; clicked => { root.filter = 4; root.filter-changed(); } } }
                 VerticalLayout { alignment: center; Chip { text: "Неполные"; enabled: !root.dialog-open; count: root.counts[5]; dot: Theme.gray; on: root.filter == 5; clicked => { root.filter = 5; root.filter-changed(); } } }
+                VerticalLayout { alignment: center; Chip { text: "Нет на K"; enabled: !root.dialog-open; count: root.counts[6]; on: root.filter == 6; clicked => { root.filter = 6; root.filter-changed(); } } }
                 Rectangle { horizontal-stretch: 1; }
                 VerticalLayout {
                     alignment: center;
@@ -244,7 +245,7 @@ export component MainWindow inherits Window {
             }
             Rectangle { width: 1px; background: Theme.line; }
             DetailsPane {
-                width: 360px;
+                width: 412px;
                 d: root.details;
                 busy: root.busy;
                 demo: root.demo;
@@ -267,10 +268,11 @@ export component MainWindow inherits Window {
                 spacing: 10px;
                 Text { text: root.selected-text; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
                 Rectangle { width: 6px; }
+                // по порядку работы: удалить мёртвые, привести имена оставшимся, поставить; затем всё сразу
+                VerticalLayout { alignment: center; Btn { text: "Удалить истёкшие и отозванные…"; danger: true; enabled: root.can-act; clicked => { root.act-delete-expired(); } } }
                 VerticalLayout { alignment: center; Btn { text: "Привести имена"; enabled: root.can-act; clicked => { root.act-rename(); } } }
                 VerticalLayout { alignment: center; Btn { text: "Установить на ПК"; enabled: root.can-act; clicked => { root.act-install(); } } }
-                VerticalLayout { alignment: center; Btn { text: "Проверить отзыв"; enabled: root.can-act; clicked => { root.act-revoke(); } } }
-                VerticalLayout { alignment: center; Btn { text: "Удалить истёкшие…"; danger: true; enabled: root.can-act; clicked => { root.act-delete-expired(); } } }
+                VerticalLayout { alignment: center; Btn { text: "Навести порядок…"; main: true; enabled: root.can-act; clicked => { root.act-tidy(); } } }
                 Rectangle { width: 8px; horizontal-stretch: 0; }
                 HorizontalLayout {
                     horizontal-stretch: 1;
