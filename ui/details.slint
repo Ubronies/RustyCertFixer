@@ -188,7 +188,7 @@ export component DetailsPane inherits Rectangle {
                 text: "Компьютер: " + (root.d.on-pc == "—" ? "хранилище не прочитано" : root.d.on-pc);
                 color: Theme.ink-2;
             }
-            if root.d.profiles-line != "": Text {
+            Text {
                 text: root.d.profiles-line;
                 color: Theme.ink-3;
                 wrap: word-wrap;

@@ -292,13 +292,76 @@ pub struct Tidy {
 
 pub fn tidy(w: &World, s: &Scope, log: &mut dyn FnMut(&str)) -> Tidy {
     let delete = for_scope(w, crate::ops::plan_delete_expired(w, log), s);
-    let gone: HashSet<&PathBuf> = delete.iter().filter_map(|a| match a { Action::DeleteDir { dir } => Some(dir), _ => None }).collect();
-    let after = World { containers: w.containers.iter().filter(|c| !gone.contains(&c.dir)).cloned().collect(), ..w.clone() };
+    let after = after_delete(w, &delete);
     let s2 = rescope(w, &after, s);
     let rename_skipped = !w.incomplete.is_empty();
     let rename = if rename_skipped { vec![] } else { for_scope(&after, crate::ops::plan_rename(&after, log), &s2) };
     let install = for_scope(&after, crate::ops::plan_install(&after), &s2);
     Tidy { delete, rename, install, rename_skipped }
+}
+
+/// Снимок, каким его увидит шаг имён после удаления: без удаляемых папок, сертификатов в хранилищах и
+/// контейнеров в реестре.
+pub fn after_delete(w: &World, delete: &[Action]) -> World {
+    let dirs: HashSet<&PathBuf> = delete.iter().filter_map(|a| match a { Action::DeleteDir { dir } => Some(dir), _ => None }).collect();
+    let certs: HashSet<(&str, [u8; 20])> = delete.iter()
+        .filter_map(|a| match a { Action::DeleteStoreCert { loc, thumb } => Some((loc.as_str(), *thumb)), _ => None }).collect();
+    let keys: HashSet<&str> = delete.iter().filter_map(|a| match a { Action::DeleteRegContainer { key_path } => Some(key_path.as_str()), _ => None }).collect();
+    World {
+        containers: w.containers.iter().filter(|c| !dirs.contains(&c.dir)).cloned().collect(),
+        stores: w.stores.iter().map(|(l, cs)| (l.clone(), cs.iter().filter(|s| !certs.contains(&(l.as_str(), s.cert.thumbprint))).cloned().collect())).collect(),
+        reg: w.reg.iter().filter(|r| !keys.contains(r.key_path.as_str())).cloned().collect(),
+        ..w.clone()
+    }
+}
+
+pub const STALE: &str = "Данные изменились, пока ждали — проверьте и запустите снова";
+pub const RENAME_INCOMPLETE: &str = "Имена не приводятся: не все хранилища прочитаны — привязки могли бы сломаться";
+
+/// Свежий снимок и план имён к нему.
+pub type Load<'a> = &'a mut dyn FnMut() -> Result<(World, Vec<Action>), String>;
+/// Выполнение плана (`ops::execute`): zip-копия или ошибка.
+pub type Exec<'a> = &'a mut dyn FnMut(&World, &[Action], &str) -> Result<PathBuf, String>;
+
+/// Шаги «Навести порядок…» (мьютекс держит вызывающий): удаление → перечитать, сверить имена с показанными (M2),
+/// неполный снимок — стоп (M1) → имена → перечитать → установка тех же отпечатков. Пустой шаг пропускается,
+/// ошибка — стоп, в тексте сделанные шаги и все zip. None — удаление по `w` уже не то, что показано: ничего не делалось.
+pub fn run_tidy(w: &World, td: &Tidy, scope: &Scope, base: &World, load: Load, exec: Exec, log: &mut dyn FnMut(&str))
+    -> Option<Result<String, String>> {
+    if tidy(w, &rescope(base, w, scope), log).delete != td.delete { return None; }
+    let mut done: Vec<&str> = vec![];
+    let mut zips: Vec<PathBuf> = vec![];
+    let sum = |done: &[&str], zips: &[PathBuf]| {
+        let z: Vec<String> = zips.iter().map(|z| z.display().to_string()).collect();
+        format!("сделано: {}; копии: {}", if done.is_empty() { "ничего".into() } else { done.join(", ") }, if z.is_empty() { "нет".into() } else { z.join(", ") })
+    };
+    let stop = |step: &str, e: String, done: &[&str], zips: &[PathBuf]| Some(Err(format!("Остановлено на шаге «{step}»: {e}. {}", sum(done, zips))));
+    if !td.delete.is_empty() {
+        match exec(w, &td.delete, "delete-expired") {
+            Ok(z) => { zips.push(z); done.push("удаление"); }
+            Err(e) => return stop("удаление", e, &done, &zips),
+        }
+    }
+    if !td.rename.is_empty() {
+        let (w2, rp) = match load() { Ok(x) => x, Err(e) => return stop("имена", e, &done, &zips) };
+        if !w2.incomplete.is_empty() { return stop("имена", RENAME_INCOMPLETE.into(), &done, &zips); }
+        if for_scope(&w2, rp, &rescope(base, &w2, scope)) != td.rename { return stop("имена", STALE.into(), &done, &zips); }
+        match exec(&w2, &td.rename, "rename") {
+            Ok(z) => { zips.push(z); done.push("имена"); }
+            Err(e) => return stop("имена", e, &done, &zips),
+        }
+    }
+    if !td.install.is_empty() {
+        let (w3, _) = match load() { Ok(x) => x, Err(e) => return stop("установка", e, &done, &zips) };
+        let plan = install_promised(&w3, &td.install);
+        if !plan.is_empty() {
+            match exec(&w3, &plan, "install") {
+                Ok(z) => { zips.push(z); done.push("установка"); }
+                Err(e) => return stop("установка", e, &done, &zips),
+            }
+        }
+    }
+    Some(Ok(format!("Готово: {}", sum(&done, &zips))))
 }
 
 /// Установка после имён: те же отпечатки, что показаны в подтверждении, но по свежему снимку (имена уже новые).
@@ -442,7 +505,7 @@ pub fn no_k_details(w: &World, n: &NoK, soon_days: i64, cache: &RevCache) -> Det
     d.in_profiles = n.profiles.len();
     let shown: Vec<&str> = n.profiles.iter().take(5).map(String::as_str).collect();
     let more = if n.profiles.len() > 5 { format!(", … (+{})", n.profiles.len() - 5) } else { String::new() };
-    d.profiles_line = if n.profiles.is_empty() { String::new() } else { format!("Профили: {} ({}{more})", n.profiles.len(), shown.join(", ")) };
+    d.profiles_line = if n.profiles.is_empty() { "Профили: нет".into() } else { format!("Профили: {} ({}{more})", n.profiles.len(), shown.join(", ")) };
     d.no_k = true;
     d
 }
@@ -469,7 +532,7 @@ pub struct DetailsView {
     /// «да» / «нет» / «—» (хранилище компьютера не прочитано)
     pub on_pc: String,
     pub in_profiles: usize,
-    /// «Ещё в профилях: N» или для «Нет на K» — «Профили: N (имена)»; пусто — строки нет
+    /// «Ещё в профилях: N|нет» или для «Нет на K» — «Профили: N (имена)|нет»
     pub profiles_line: String,
     /// сертификат без папки на K: ключа нет, проверять и показывать на K нечего
     pub no_k: bool,
@@ -523,7 +586,7 @@ fn details_of(w: &World, c: &Container, s: Status, cache: &RevCache, rename_plan
         rename: rename_preview(rename_plan, c),
         on_pc: on_pc_text(ci.and_then(|c| on_pc(w, &c.thumbprint))).into(),
         in_profiles,
-        profiles_line: if in_profiles > 0 { format!("Ещё в профилях: {in_profiles}") } else { String::new() },
+        profiles_line: format!("Ещё в профилях: {}", if in_profiles > 0 { in_profiles.to_string() } else { "нет".into() }),
         no_k: false,
         thumb: ci.map_or(String::new(), |c| thumb_hex(&c.thumbprint)),
         folder: c.folder.clone(),

@@ -83,7 +83,7 @@ fn settings(auto_delete: bool) -> Settings { Settings { auto: true, auto_delete,
 
 fn daily(root: &Path, s: &Settings, vol: Option<&str>, eff: &mut Fake, revoked: bool) -> (i32, Vec<String>) {
     let mut log = vec![];
-    let rc = run_daily_with(s, &mut || Ok(world(root, vec![], vol)), eff, &mut |l| log.push(l.to_string()), &mut |_| revoked);
+    let rc = run_daily_with(s, &mut || Ok(world(root, vec![], vol)), eff, &mut |l| log.push(l.to_string()), &mut |_| revoked, &mut || false);
     (rc, log)
 }
 
@@ -132,7 +132,7 @@ fn daily_empty_plans_make_no_zip_and_revoked_kept_without_auto_delete() {
     let mut f = fake(r);
     let mut log = vec![];
     let rc = run_daily_with(&settings(false), &mut || Ok(world(r, installed.clone(), Some(VOL))), &mut f,
-        &mut |l| log.push(l.to_string()), &mut |_| true);
+        &mut |l| log.push(l.to_string()), &mut |_| true, &mut || false);
     assert_eq!(rc, 0, "{log:#?}");
     assert!(f.calls.is_empty(), "{:?}", f.calls);
     assert!(!r.join("_RCF").exists(), "{log:#?}");
@@ -157,7 +157,7 @@ fn daily_without_volume_skips_install() {
 fn daily_without_k_returns_0() {
     let mut f = Fake { root: PathBuf::from(r"Z:\nope"), calls: vec![], fail_add: false };
     let mut log = vec![];
-    let rc = run_daily_with(&settings(true), &mut || Err(LoadError::NoK), &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+    let rc = run_daily_with(&settings(true), &mut || Err(LoadError::NoK), &mut f, &mut |l| log.push(l.to_string()), &mut |_| false, &mut || false);
     assert_eq!(rc, 0);
     assert!(f.calls.is_empty());
     assert!(log.iter().any(|l| l.contains("K")), "{log:#?}");
@@ -188,7 +188,7 @@ fn daily_skips_delete_when_world_incomplete() {
     let mut f = fake(r);
     let mut log = vec![];
     let rc = run_daily_with(&settings(true), &mut || Ok(World { incomplete: vec!["профиль Иванов".into()], ..world(r, vec![], Some(VOL)) }),
-        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false, &mut || false);
     assert_eq!(rc, 0, "{log:#?}");
     assert!(r.join("exp.000").is_dir());
     assert!(f.calls.is_empty(), "{:?}", f.calls);
@@ -202,16 +202,16 @@ fn load_errors_other_than_no_k_give_1() {
     mk(r, "old.000", "oldname", VALID);
     let other = || Err(LoadError::Other("реестр недоступен".into()));
     let mut log = vec![];
-    assert_eq!(run_daily_with(&settings(false), &mut other.clone(), &mut fake(r), &mut |l| log.push(l.to_string()), &mut |_| false), 1);
+    assert_eq!(run_daily_with(&settings(false), &mut other.clone(), &mut fake(r), &mut |l| log.push(l.to_string()), &mut |_| false, &mut || false), 1);
     assert!(log.iter().any(|l| l.contains("реестр недоступен")), "{log:#?}");
     // первая загрузка удалась, повторная — нет
     let mut n = 0;
     let mut flaky = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::Other("сбой".into())) } };
-    assert_eq!(run_daily_with(&settings(false), &mut flaky, &mut fake(r), &mut |_| {}, &mut |_| false), 1);
+    assert_eq!(run_daily_with(&settings(false), &mut flaky, &mut fake(r), &mut |_| {}, &mut |_| false, &mut || false), 1);
     // K пропал посреди запуска — как и при первой загрузке, не ошибка
     let mut n = 0;
     let mut gone = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::NoK) } };
-    assert_eq!(run_daily_with(&settings(false), &mut gone, &mut fake(r), &mut |_| {}, &mut |_| false), 0);
+    assert_eq!(run_daily_with(&settings(false), &mut gone, &mut fake(r), &mut |_| {}, &mut |_| false, &mut || false), 0);
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn daily_skips_rename_when_world_incomplete() {
     let mut f = fake(r);
     let mut log = vec![];
     let rc = run_daily_with(&settings(false), &mut || Ok(World { incomplete: vec!["профиль Иванов".into()], ..world(r, vec![], Some(VOL)) }),
-        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false, &mut || false);
     assert_eq!(rc, 0, "{log:#?}");
     assert!(r.join("old.000").is_dir(), "{log:#?}");
     assert!(log.iter().any(|l| l.contains("Переименование пропущено") && l.contains("профиль Иванов")), "{log:#?}");
@@ -237,10 +237,39 @@ fn daily_auto_delete_removes_revoked_with_injected_check() {
     let mut log = vec![];
     let mut asked = 0;
     let rc = run_daily_with(&settings(true), &mut || Ok(world(r, vec![], Some(VOL))), &mut f,
-        &mut |l| log.push(l.to_string()), &mut |_| { asked += 1; true });
+        &mut |l| log.push(l.to_string()), &mut |_| { asked += 1; true }, &mut || false);
     assert_eq!(rc, 0, "{log:#?}");
     assert_eq!(asked, 1, "один сертификат — одна проверка");
     assert!(!f.calls.iter().any(|c| c.starts_with("add")), "отозванный не ставим: {:?}", f.calls);
     assert!(scan(r).unwrap().is_empty(), "папка отозванного удалена: {log:#?}");
     assert!(zips(r).iter().any(|z| z.contains("_delete")), "{:?}", zips(r));
+}
+
+#[test]
+fn daily_revocation_check_stops_on_time_budget() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "rev.000", "rev", VALID);
+    let mut log = vec![];
+    let mut asked = 0;
+    let rc = run_daily_with(&settings(true), &mut || Ok(world(r, vec![], Some(VOL))), &mut fake(r),
+        &mut |l| log.push(l.to_string()), &mut |_| { asked += 1; true }, &mut || true);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert_eq!(asked, 0);
+    assert!(log.iter().any(|l| l.contains("проверка отзыва остановлена по времени, проверено 0 из 1")), "{log:#?}");
+    assert_eq!(scan(r).unwrap().len(), 1, "не проверенный не удаляется");
+}
+
+#[test]
+fn daily_deletes_before_rename_and_install() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "exp.000", "exp", EXPIRED);
+    mk(r, "old.000", "oldname", VALID);
+    let (rc, log) = daily(r, &settings(true), Some(VOL), &mut fake(r), false);
+    assert_eq!(rc, 0, "{log:#?}");
+    let z = zips(r);
+    let pos = |k: &str| log.iter().position(|l| l.starts_with(k)).unwrap_or_else(|| panic!("{k}: {log:#?}"));
+    assert!(pos("delete:") < pos("rename:") && pos("rename:") < pos("install:"), "{log:#?}");
+    assert_eq!(z.len(), 3, "{z:?}");
 }

@@ -3,7 +3,7 @@ use crate::{Details, KeyRow, MainWindow, YearMark};
 use rcf::archive::{self, ImportItem, TmpDir};
 use rcf::keytest::KeyTest;
 use rcf::ops::{self, Action, World};
-use rcf::revoke;
+use rcf::revoke::{self, Revocation};
 use rcf::settings::Settings;
 use rcf::status::Status;
 use rcf::token::TokenContainer;
@@ -20,8 +20,7 @@ use time::OffsetDateTime;
 const ROOT: &str = r"K:\";
 const AUTO_BUSY: &str = "Идёт автоматическая обработка, попробуйте позже";
 const LOAD_BUSY: &str = "Идёт автоматическая обработка, данные обновятся позже";
-const STALE: &str = "Данные изменились, пока ждали — проверьте и запустите снова";
-const RENAME_INCOMPLETE: &str = "Имена не приводятся: не все хранилища прочитаны — привязки могли бы сломаться";
+use view::{RENAME_INCOMPLETE, STALE};
 
 /// Мьютекс авторежима для меняющей работы; Err — текст для строки внизу.
 fn lock() -> Result<rcf::auto::AutoLock, String> {
@@ -216,11 +215,13 @@ fn refresh(ui: &MainWindow) {
             s.checked.retain(|d| shown.contains(d));
             s.rows.set_vec(s.visible.iter().map(|&i| key_row(&rows[i], s.checked.contains(&w.containers[i].dir))).collect::<Vec<_>>());
         }
+        ui.set_nok_mode(s.nok_mode);
         ui.set_counts(ModelRc::new(VecModel::from(view::filter_counts(&statuses, s.no_k.len()).map(|n| n as i32).to_vec())));
         ui.set_years(ModelRc::new(VecModel::from(ax.years().iter()
             .map(|y| YearMark { tick: y.tick, mid: y.mid, label: y.year.to_string().into() }).collect::<Vec<_>>())));
         ui.set_today(ax.frac(w.now));
-        let checked_rev = ops::revocation_candidates(&w).iter().filter(|c| s.cache.contains_key(&c.thumbprint)).count();
+        let checked_rev = ops::revocation_candidates(&w).iter()
+            .filter(|c| matches!(s.cache.get(&c.thumbprint), Some(Revocation::Good | Revocation::Revoked))).count();
         let mut sub = view::count_text(w.containers.len());
         if s.rev_checking { sub += ", проверяю отзыв…"; } else if checked_rev > 0 { sub += &format!(", отзыв проверен у {checked_rev}"); }
         if !w.incomplete.is_empty() { sub += &format!(", не прочитано: {}", w.incomplete.join(", ")); }
@@ -375,6 +376,8 @@ fn apply_load(ui: &MainWindow, r: Loaded) {
                 s.current = cur.and_then(|d| w.containers.iter().position(|c| c.dir == d));
                 s.world = Some(Arc::new(w));
                 s.rename_plan = plan;
+                // «не проверен» не запоминаем: при следующей загрузке проверка повторится
+                s.cache.retain(|_, r| !matches!(r, Revocation::Unknown(_)));
                 sync_revoked(s);
             });
             ui.set_no_k(false);
@@ -494,46 +497,6 @@ fn ask_tidy(ui: &MainWindow) {
     }
     let zip = format!("по копии на каждый шаг в {}", w.root.join("_RCF").join("backup").display());
     confirm(ui, "Навести порядок", &body, &warn.join(" "), &zip, vec![], "Выполнить", Pending::Tidy { tidy: td, scope: sc, base: w });
-}
-
-/// Шаги «Навести порядок…» под мьютексом: удаление → перечитать, сверить и привести имена → перечитать и установить.
-/// None — первый шаг уже не совпал с показанным, ничего не делалось.
-fn run_tidy(w: &World, td: &view::Tidy, scope: &view::Scope, base: &World, rev: &HashSet<[u8; 20]>) -> Option<Result<String, String>> {
-    let fresh = view::tidy(w, &view::rescope(base, w, scope), &mut log);
-    if fresh.delete != td.delete { return None; }
-    let mut done: Vec<&str> = vec![];
-    let mut zips: Vec<PathBuf> = vec![];
-    let sum = |done: &[&str], zips: &[PathBuf]| {
-        let z: Vec<String> = zips.iter().map(|z| z.display().to_string()).collect();
-        format!("сделано: {}; копии: {}", if done.is_empty() { "ничего".into() } else { done.join(", ") }, if z.is_empty() { "нет".into() } else { z.join(", ") })
-    };
-    let stop = |step: &str, e: String, done: &[&str], zips: &[PathBuf]| Some(Err(format!("Остановлено на шаге «{step}»: {e}. {}", sum(done, zips))));
-    if !td.delete.is_empty() {
-        match ops::execute(w, &td.delete, "delete-expired", &mut log) {
-            Ok(z) => { zips.push(z); done.push("удаление"); }
-            Err(e) => return stop("удаление", e, &done, &zips),
-        }
-    }
-    if !td.rename.is_empty() {
-        let (w2, rp) = match load_rev(rev) { Ok(x) => x, Err(e) => return stop("имена", e.to_string(), &done, &zips) };
-        if !w2.incomplete.is_empty() { return stop("имена", RENAME_INCOMPLETE.into(), &done, &zips); }
-        if view::for_scope(&w2, rp, &view::rescope(base, &w2, scope)) != td.rename { return stop("имена", STALE.into(), &done, &zips); }
-        match ops::execute(&w2, &td.rename, "rename", &mut log) {
-            Ok(z) => { zips.push(z); done.push("имена"); }
-            Err(e) => return stop("имена", e, &done, &zips),
-        }
-    }
-    if !td.install.is_empty() {
-        let (w3, _) = match load_rev(rev) { Ok(x) => x, Err(e) => return stop("установка", e.to_string(), &done, &zips) };
-        let plan = view::install_promised(&w3, &td.install);
-        if !plan.is_empty() {
-            match ops::execute(&w3, &plan, "install", &mut log) {
-                Ok(z) => { zips.push(z); done.push("установка"); }
-                Err(e) => return stop("установка", e, &done, &zips),
-            }
-        }
-    }
-    Some(Ok(format!("Готово: {}", sum(&done, &zips))))
 }
 
 fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
@@ -716,7 +679,8 @@ fn wire_actions(ui: &MainWindow) {
             }),
             Pending::Tidy { tidy, scope, base } => {
                 let rev = with(|s| view::revoked_set(&s.cache));
-                mutate(&ui, "Навожу порядок…", move |w, _| run_tidy(w, &tidy, &scope, &base, &rev));
+                mutate(&ui, "Навожу порядок…", move |w, _| view::run_tidy(w, &tidy, &scope, &base,
+                    &mut || load_rev(&rev).map_err(|e| e.to_string()), &mut |w, a, name| ops::execute(w, a, name, &mut log), &mut log));
             }
             Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w, _| {
                 let _tmp = tmp; // распакованное удаляется, как только импорт закончен

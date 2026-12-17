@@ -300,6 +300,7 @@ fn rows_and_details_from_world() {
     assert_eq!((d0.stamp.as_str(), d0.key_until.as_str(), d0.key_short), ("Истёк 19.06.2024", "19.06.2024 — раньше сертификата", true));
     assert_eq!(d0.cert_until, "28.04.2038");
     assert_eq!(d0.revocation, "не проверен");
+    assert_eq!((d.profiles_line.as_str(), d0.profiles_line.as_str()), ("Ещё в профилях: 1", "Ещё в профилях: нет"));
 }
 
 #[test]
@@ -446,4 +447,100 @@ fn tidy_sections_on_world_without_deleted_folders() {
     let inst = install_promised(&renamed, &td.install);
     assert_eq!(inst, vec![Action::Install { thumb: [2; 20], fqcn: reader_fqcn(r, "new-name") }]);
     assert_eq!(install_promised(&renamed, &[]), vec![]);
+}
+
+/// Истёкший e1 и действующий ok (ему нужны имена и установка); `LocalMachine` прочитан.
+fn tidy_world(r: &Path) -> World {
+    World {
+        k_volume: Some(r"FAT12\T_X".into()),
+        ..world(r, vec![cont(r, "e1", Some(cert(datetime!(2025-01-01 0:00 UTC), None, 1)), true, false),
+                        cont(r, "ok", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 2)), true, false)],
+            vec![(LOCAL_MACHINE, vec![])])
+    }
+}
+
+type Calls = Vec<String>;
+fn fake_exec<'a>(calls: &'a mut Calls, fail: &'a str) -> impl FnMut(&World, &[Action], &str) -> Result<std::path::PathBuf, String> + 'a {
+    move |_, _, action| {
+        calls.push(action.to_string());
+        if action == fail { Err("сбой".into()) } else { Ok(format!("{action}.zip").into()) }
+    }
+}
+
+#[test]
+fn run_tidy_step1_mismatch_changes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let w = tidy_world(t.path());
+    let td = tidy(&w, &Scope::All, &mut |_| {});
+    let renewed = World { containers: w.containers[1..].to_vec(), ..w.clone() }; // e1 уже нет
+    let mut calls = vec![];
+    let r = run_tidy(&renewed, &td, &Scope::All, &w, &mut || unreachable!(), &mut fake_exec(&mut calls, ""), &mut |_| {});
+    assert_eq!(r, None);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn run_tidy_stale_at_names_reports_delete_zip() {
+    let t = tempfile::tempdir().unwrap();
+    let w = tidy_world(t.path());
+    let td = tidy(&w, &Scope::All, &mut |_| {});
+    let gone = World { containers: vec![], ..w.clone() }; // и ok пропал, пока удаляли
+    let mut calls = vec![];
+    let r = run_tidy(&w, &td, &Scope::All, &w, &mut || Ok((gone.clone(), vec![])), &mut fake_exec(&mut calls, ""), &mut |_| {});
+    let e = r.unwrap().unwrap_err();
+    assert!(e.contains(STALE) && e.contains("delete-expired.zip") && e.contains("имена"), "{e}");
+    assert_eq!(calls, ["delete-expired"]);
+}
+
+#[test]
+fn run_tidy_install_error_lists_all_zips() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = tidy_world(r);
+    let td = tidy(&w, &Scope::All, &mut |_| {});
+    let after = World { containers: w.containers[1..].to_vec(), ..w.clone() };
+    let rp = plan_rename(&after, &mut |_| {});
+    let mut calls = vec![];
+    let res = run_tidy(&w, &td, &Scope::All, &w, &mut || Ok((after.clone(), rp.clone())), &mut fake_exec(&mut calls, "install"), &mut |_| {});
+    let e = res.unwrap().unwrap_err();
+    assert!(e.contains("установка") && e.contains("delete-expired.zip") && e.contains("rename.zip") && e.contains("сбой"), "{e}");
+    assert_eq!(calls, ["delete-expired", "rename", "install"]);
+}
+
+#[test]
+fn run_tidy_skips_empty_steps() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = World { containers: tidy_world(r).containers[1..].to_vec(), ..tidy_world(r) };
+    let td = tidy(&w, &Scope::All, &mut |_| {});
+    assert!(td.delete.is_empty());
+    let rp = plan_rename(&w, &mut |_| {});
+    let mut calls = vec![];
+    let ok = run_tidy(&w, &td, &Scope::All, &w, &mut || Ok((w.clone(), rp.clone())), &mut fake_exec(&mut calls, ""), &mut |_| {});
+    let m = ok.unwrap().unwrap();
+    assert_eq!(calls, ["rename", "install"]);
+    assert!(m.contains("rename.zip") && m.contains("install.zip") && !m.contains("delete"), "{m}");
+}
+
+#[test]
+fn after_delete_drops_folders_store_certs_and_registry() {
+    use rcf::cpreg::RegContainer;
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let e = cert(datetime!(2025-01-01 0:00 UTC), None, 1);
+    let ok = cert(datetime!(2028-01-01 0:00 UTC), None, 2);
+    let w = World {
+        reg: vec![RegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\e".into(), name: "e".into(), cert: Some(e.clone()) }],
+        ..world(r, vec![cont(r, "e1", Some(e.clone()), true, false), cont(r, "ok", Some(ok.clone()), true, false)],
+            vec![("S-1", vec![stored(&e), stored(&ok)]), (LOCAL_MACHINE, vec![stored(&e)])])
+    };
+    let a = after_delete(&w, &[
+        Action::DeleteDir { dir: r.join("e1") },
+        Action::DeleteStoreCert { loc: "S-1".into(), thumb: [1; 20] },
+        Action::DeleteStoreCert { loc: LOCAL_MACHINE.into(), thumb: [1; 20] },
+        Action::DeleteRegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\e".into() },
+    ]);
+    assert_eq!(a.containers.iter().map(|c| c.folder.as_str()).collect::<Vec<_>>(), ["ok"]);
+    assert_eq!(a.stores.iter().map(|(l, v)| (l.as_str(), v.len())).collect::<Vec<_>>(), [("S-1", 1), (LOCAL_MACHINE, 0)]);
+    assert!(a.reg.is_empty());
 }

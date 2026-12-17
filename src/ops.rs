@@ -240,10 +240,20 @@ pub fn revocation_candidates(w: &World) -> Vec<&CertInfo> {
 }
 
 /// Проверить отзыв у `revocation_candidates` и записать отозванные в `w.revoked`. `check(der)` — true только для
-/// подтверждённого отзыва (в тестах — подделка без сети).
-pub fn mark_revoked(w: &mut World, check: &mut dyn FnMut(&[u8]) -> bool) {
-    let hit: Vec<[u8; 20]> = revocation_candidates(w).into_iter().filter(|c| check(&c.der)).map(|c| c.thumbprint).collect();
+/// подтверждённого отзыва (в тестах — подделка без сети). `out_of_time()` спрашивается перед каждым: true —
+/// остальные не проверяются (остаются «не проверен»). Возвращает (проверено, всего).
+pub fn mark_revoked(w: &mut World, check: &mut dyn FnMut(&[u8]) -> bool, out_of_time: &mut dyn FnMut() -> bool) -> (usize, usize) {
+    let all = revocation_candidates(w);
+    let total = all.len();
+    let mut hit = vec![];
+    let mut done = 0;
+    for c in all {
+        if out_of_time() { break; }
+        done += 1;
+        if check(&c.der) { hit.push(c.thumbprint); }
+    }
     w.revoked.extend(hit);
+    (done, total)
 }
 
 /// Правила «Откуда удаляем истёкший или отозванный ключ». Порядок: Relink (пока старый контейнер цел),

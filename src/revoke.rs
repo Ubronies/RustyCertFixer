@@ -40,6 +40,38 @@ impl Drop for Guard {
 
 fn unk(s: &str) -> Revocation { Revocation::Unknown(s.into()) }
 
+/// Отзыв по отметкам цепочки: отозван только сам сертификат (`leaf_revoked`); отозванный УЦ выше и
+/// приостановка (certificateHold, причина 6) — «не проверен», такое не удаляется. Причина не прочитана — отозван.
+/// None — отзыва нет, решают остальные отметки.
+pub fn decide(leaf_revoked: bool, chain_revoked: bool, reason: Option<u32>) -> Option<Revocation> {
+    match (leaf_revoked, reason) {
+        (true, Some(6)) => Some(unk("приостановлен")),
+        (true, _) => Some(Revocation::Revoked),
+        (false, _) if chain_revoked => Some(unk("отозван сертификат УЦ в цепочке")),
+        _ => None,
+    }
+}
+
+/// Код причины из расширения CRL 2.5.29.21: DER ENUMERATED (0x0A, длина 1).
+pub fn crl_reason(der: &[u8]) -> Option<u32> {
+    match der { [0x0A, 0x01, n] => Some(*n as u32), _ => None }
+}
+
+/// Причина отзыва листа из записи CRL, если Windows её отдала.
+/// SAFETY: `info` — null или указатель из живой цепочки.
+unsafe fn leaf_reason(info: *const CERT_REVOCATION_INFO) -> Option<u32> {
+    // SAFETY: каждый указатель проверяется на null, массив расширений читается по cExtension
+    unsafe {
+        let info = info.as_ref()?;
+        if (info.cbSize as usize) < size_of::<CERT_REVOCATION_INFO>() { return None; }
+        let entry = info.pCrlInfo.as_ref()?.pCrlEntry.as_ref()?;
+        if entry.rgExtension.is_null() { return None; }
+        (0..entry.cExtension as usize).map(|i| &*entry.rgExtension.add(i))
+            .find(|e| !e.pszObjId.is_null() && core::ffi::CStr::from_ptr(e.pszObjId as *const _).to_bytes() == b"2.5.29.21")
+            .and_then(|e| if e.Value.pbData.is_null() { None } else { crl_reason(core::slice::from_raw_parts(e.Value.pbData, e.Value.cbData as usize)) })
+    }
+}
+
 /// Только отзыв: недоверенный корень (нет корней ГОСТ на ПК) отзывом не считается.
 /// `timeout_ms` ограничивает всю цепочку целиком.
 pub fn check(der: &[u8], timeout_ms: u32) -> Revocation {
@@ -64,15 +96,22 @@ pub fn check(der: &[u8], timeout_ms: u32) -> Revocation {
         let c = &*g.chain;
         let mut err = c.TrustStatus.dwErrorStatus;
         let mut lone = true; // один элемент = корень исключён из проверки, проверять нечего
+        let (mut leaf_revoked, mut reason) = (false, None);
         if c.cChain > 0 && !c.rgpChain.is_null() && !(*c.rgpChain).is_null() {
             let s = &**c.rgpChain;
             err |= s.TrustStatus.dwErrorStatus;
             lone = s.cElement < 2;
             for i in 0..s.cElement as usize {
-                err |= (**s.rgpElement.add(i)).TrustStatus.dwErrorStatus;
+                let e = &**s.rgpElement.add(i);
+                err |= e.TrustStatus.dwErrorStatus;
+                // rgpElement[0] — сам сертификат
+                if i == 0 && e.TrustStatus.dwErrorStatus & CERT_TRUST_IS_REVOKED != 0 {
+                    leaf_revoked = true;
+                    reason = leaf_reason(e.pRevocationInfo);
+                }
             }
         }
-        if err & CERT_TRUST_IS_REVOKED != 0 { return Revocation::Revoked; }
+        if let Some(r) = decide(leaf_revoked, err & CERT_TRUST_IS_REVOKED != 0, reason) { return r; }
         if err & CERT_TRUST_IS_OFFLINE_REVOCATION != 0 { return unk("нет связи с CRL"); }
         if err & CERT_TRUST_IS_PARTIAL_CHAIN != 0 { return unk("неполная цепочка"); }
         if err & CERT_TRUST_REVOCATION_STATUS_UNKNOWN != 0 { return unk("статус отзыва неизвестен"); }

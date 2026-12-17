@@ -745,7 +745,12 @@ fn revocation_candidates_skip_expired_foreign_and_duplicates() {
     assert_eq!(got, vec![1, 4]);
     let mut w = w;
     let mut asked = vec![];
-    mark_revoked(&mut w, &mut |der| { asked.push(der.len()); asked.len() == 2 });
+    assert_eq!(mark_revoked(&mut w, &mut |der| { asked.push(der.len()); asked.len() == 2 }, &mut || false), (2, 2));
     assert_eq!(asked.len(), 2);
     assert_eq!(w.revoked, [[4u8; 20]].into());
+    // время вышло после первого: второй не проверяется и остаётся «не проверен»
+    let mut w2 = World { revoked: Default::default(), ..w };
+    let mut ticks = 0;
+    assert_eq!(mark_revoked(&mut w2, &mut |_| true, &mut || { ticks += 1; ticks > 1 }), (1, 2));
+    assert_eq!(w2.revoked, [[1u8; 20]].into());
 }

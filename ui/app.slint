@@ -74,6 +74,8 @@ export component MainWindow inherits Window {
     in property <bool> busy;
     in property <bool> loading: true;
     in property <bool> no-k;
+    // фильтр «Нет на K»: имена и установка таких строк не касаются
+    in property <bool> nok-mode;
     in property <string> subtitle;
     // demo: кнопки действий открывают подтверждение, но «Выполнить» нет; добавление ключей выключено
     // последняя строка журнала или результат; kind: 0 — обычный, 1 — идёт работа, 2 — ошибка
@@ -270,8 +272,8 @@ export component MainWindow inherits Window {
                 Rectangle { width: 6px; }
                 // по порядку работы: удалить мёртвые, привести имена оставшимся, поставить; затем всё сразу
                 VerticalLayout { alignment: center; Btn { text: "Удалить истёкшие и отозванные…"; danger: true; enabled: root.can-act; clicked => { root.act-delete-expired(); } } }
-                VerticalLayout { alignment: center; Btn { text: "Привести имена"; enabled: root.can-act; clicked => { root.act-rename(); } } }
-                VerticalLayout { alignment: center; Btn { text: "Установить на ПК"; enabled: root.can-act; clicked => { root.act-install(); } } }
+                VerticalLayout { alignment: center; Btn { text: "Привести имена"; enabled: root.can-act && !root.nok-mode; clicked => { root.act-rename(); } } }
+                VerticalLayout { alignment: center; Btn { text: "Установить на ПК"; enabled: root.can-act && !root.nok-mode; clicked => { root.act-install(); } } }
                 VerticalLayout { alignment: center; Btn { text: "Навести порядок…"; main: true; enabled: root.can-act; clicked => { root.act-tidy(); } } }
                 Rectangle { width: 8px; horizontal-stretch: 0; }
                 HorizontalLayout {
