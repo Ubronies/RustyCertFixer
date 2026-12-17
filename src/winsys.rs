@@ -143,8 +143,31 @@ pub fn rcf_data_dir() -> PathBuf {
         s
     };
     let dir = PathBuf::from(if base.is_empty() { r"C:\ProgramData".into() } else { base }).join("RCF");
-    SECURED.call_once(|| { let _ = secure_dir(&dir); });
+    SECURED.call_once(|| if let Err(e) = secure_dir(&dir) {
+        // applog::log снова вызвал бы rcf_data_dir изнутри call_once — пишем напрямую
+        let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        crate::applog::log_to(&dir.join("logs"), now, &format!("Права на {} не заданы: {e}", dir.display()));
+    });
     dir
+}
+
+/// `<data>\tmp\<tag>-<pid>-<n>-<наносекунды>`: имя заранее не угадать.
+pub fn tmp_path(data: &std::path::Path, tag: &str, n: u64) -> PathBuf {
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    data.join("tmp").join(format!("{tag}-{}-{n}-{ns}", std::process::id()))
+}
+
+/// Новая папка под `<ProgramData>\RCF\tmp` с защищёнными правами (`secure_dir`); уже существующая — ошибка
+/// (её мог подложить кто-то другой). Удаляет вызывающий.
+pub fn fresh_tmp(tag: &str) -> Result<PathBuf, String> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = tmp_path(&rcf_data_dir(), tag, SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let parent = p.parent().ok_or("у временной папки нет родителя")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if is_reparse(parent) { return Err(format!("{} — ссылка, не пишу", parent.display())); }
+    std::fs::create_dir(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    secure_dir(&p).inspect_err(|_| { let _ = std::fs::remove_dir(&p); })?;
+    Ok(p)
 }
 
 /// Ссылка (junction, symlink): по ней не пишем и права не ставим — увела бы в чужую папку.
@@ -232,5 +255,14 @@ mod tests {
     fn wide_nul_terminated() {
         assert_eq!(super::wide("Aя"), vec![0x41, 0x44F, 0]);
         assert_eq!(super::wide(""), vec![0]);
+    }
+
+    #[test]
+    fn tmp_under_rcf_data_not_temp() {
+        let data = std::path::Path::new(r"C:\ProgramData\RCF");
+        let (a, b) = (super::tmp_path(data, "reg", 1), super::tmp_path(data, "reg", 2));
+        assert_eq!(a.parent(), Some(data.join("tmp").as_path()));
+        assert!(!a.starts_with(std::env::temp_dir()));
+        assert_ne!(a, b);
     }
 }

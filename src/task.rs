@@ -57,12 +57,13 @@ fn schtasks(args: &[&str]) -> Result<(), String> {
 }
 
 fn create(name: &str, xml: &str) -> Result<(), String> {
-    let file = std::env::temp_dir().join(format!("rcf-task-{}.xml", std::process::id()));
+    let dir = crate::winsys::fresh_tmp("task").map_err(|e| format!("XML задачи не записан: {e}"))?;
+    let file = dir.join("task.xml");
     let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE с BOM
     bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
-    std::fs::write(&file, bytes).map_err(|e| format!("XML задачи не записан: {e}"))?;
-    let r = schtasks(&["/Create", "/TN", name, "/XML", &file.to_string_lossy(), "/F"]);
-    let _ = std::fs::remove_file(&file);
+    let r = std::fs::write(&file, bytes).map_err(|e| format!("XML задачи не записан: {e}"))
+        .and_then(|()| schtasks(&["/Create", "/TN", name, "/XML", &file.to_string_lossy(), "/F"]));
+    let _ = std::fs::remove_dir_all(&dir);
     r.map_err(|e| format!("задача «{name}» не создана: {e}"))
 }
 

@@ -80,8 +80,8 @@ impl Backup {
         r
     }
 
-    /// Рекурсивно, ничего не пропуская (в т.ч. `backup (n)` и `*.backup`). Нечитаемый файл — Err,
-    /// после чего finish тоже вернёт Err.
+    /// Рекурсивно, ничего не пропуская (в т.ч. `backup (n)` и `*.backup`). Нечитаемый файл или ссылка
+    /// (junction, symlink) — Err, после чего finish тоже вернёт Err.
     pub fn add_dir(&mut self, dir: &Path, as_name: &str) -> io::Result<()> {
         let r = self.add_dir_inner(dir, as_name);
         self.track(r)
@@ -89,11 +89,14 @@ impl Backup {
 
     fn add_dir_inner(&mut self, dir: &Path, as_name: &str) -> io::Result<()> {
         let as_name = norm(as_name)?;
+        if crate::winsys::is_reparse(dir) { return Err(invalid(&format!("{} — ссылка, в копию не беру", dir.display()))); }
         self.zip.as_mut().unwrap().add_directory(format!("{as_name}/"), opts())?;
         for e in fs::read_dir(dir)? {
             let e = e?;
             let name = format!("{as_name}/{}", e.file_name().to_string_lossy());
-            if e.file_type()?.is_dir() {
+            if e.file_type()?.is_symlink() || crate::winsys::is_reparse(&e.path()) {
+                return Err(invalid(&format!("{} — ссылка, в копию не беру", e.path().display())));
+            } else if e.file_type()?.is_dir() {
                 self.add_dir_inner(&e.path(), &name)?;
             } else {
                 self.add_bytes_inner(&name, &fs::read(e.path())?)?;

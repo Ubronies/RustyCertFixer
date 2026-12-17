@@ -17,6 +17,17 @@ impl Default for Settings {
 
 fn path() -> PathBuf { crate::winsys::rcf_data_dir().join("settings.toml") }
 
+/// Файл, который мог подложить или править обычный пользователь (владелец не Администраторы/SYSTEM или
+/// есть право записи), удаляется: иначе чужие настройки включили бы удаление от SYSTEM. true — удалён.
+fn drop_untrusted(p: &Path) -> bool {
+    if !p.exists() { return false; }
+    let Err(e) = crate::update::acl_safe(p) else { return false };
+    let r = std::fs::remove_file(p);
+    crate::applog::log(&format!("Настройки {}: {e} — файл удалён{}", p.display(),
+        r.map_or_else(|e| format!(", но не до конца: {e}"), |()| ", будет создан заново".into())));
+    true
+}
+
 impl Settings {
     /// Битый файл — умолчания и строка в журнале.
     pub fn load() -> Settings {
@@ -26,11 +37,22 @@ impl Settings {
         s
     }
 
+    /// Для авторежима (SYSTEM): недоверенный файл удаляется и создаётся заново с умолчаниями.
+    pub fn load_for_auto() -> Settings {
+        if drop_untrusted(&path()) {
+            let d = Settings::default();
+            if let Err(e) = d.save() { crate::applog::log(&format!("Настройки не созданы заново: {e}")); }
+            return d;
+        }
+        Self::load()
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let p = path();
         if p.parent().is_some_and(crate::winsys::is_reparse) {
             return Err(std::io::Error::other("папка настроек — ссылка, не пишу"));
         }
+        drop_untrusted(&p);
         self.save_to(&p)
     }
 

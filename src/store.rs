@@ -30,7 +30,7 @@ const MY_KEY: &str = r"Software\Microsoft\SystemCertificates\My";
 /// Открытое хранилище; закрывается при Drop (до закрытия раздела реестра).
 struct Store {
     h: HCERTSTORE,
-    _key: Option<Key>,
+    _key: Key,
 }
 impl Drop for Store {
     fn drop(&mut self) {
@@ -40,28 +40,23 @@ impl Drop for Store {
 }
 
 /// `None` — хранилища нет и `create` не просили (для чтения это «пусто»).
+/// «Локальный компьютер» открывается так же, через раздел `HKLM\SOFTWARE\Microsoft\SystemCertificates\My`:
+/// ровно та ветка, что уходит в zip-копию (системное хранилище добавило бы ещё групповую политику и т.п.).
 fn open(loc: &StoreLoc, create: bool) -> Result<Option<Store>, String> {
-    match loc {
-        StoreLoc::UserHive(root) => {
-            let key = if create { reg_create(*root, MY_KEY, KEY_READ | KEY_WRITE) } else { reg_open(*root, MY_KEY, KEY_READ | KEY_WRITE) };
-            let key = match key {
-                Ok(k) => k,
-                Err(2) if !create => return Ok(None), // ERROR_FILE_NOT_FOUND
-                Err(e) => return Err(format!("раздел «Личное» не открыт (код {e})")),
-            };
-            // SAFETY: pvPara — открытый HKEY, живёт дольше хранилища (поле _key)
-            let h = unsafe { CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, key.0 as *const c_void) };
-            if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
-            Ok(Some(Store { h, _key: Some(key) }))
-        }
-        StoreLoc::LocalMachine => {
-            let name = wide("My");
-            // SAFETY: имя с нулём
-            let h = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, name.as_ptr() as *const c_void) };
-            if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
-            Ok(Some(Store { h, _key: None }))
-        }
-    }
+    let root = match loc {
+        StoreLoc::UserHive(root) => *root,
+        StoreLoc::LocalMachine => windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+    };
+    let key = if create { reg_create(root, MY_KEY, KEY_READ | KEY_WRITE) } else { reg_open(root, MY_KEY, KEY_READ | KEY_WRITE) };
+    let key = match key {
+        Ok(k) => k,
+        Err(2) if !create => return Ok(None), // ERROR_FILE_NOT_FOUND
+        Err(e) => return Err(format!("раздел «Личное» не открыт (код {e})")),
+    };
+    // SAFETY: pvPara — открытый HKEY, живёт дольше хранилища (поле _key)
+    let h = unsafe { CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, key.0 as *const c_void) };
+    if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
+    Ok(Some(Store { h, _key: key }))
 }
 
 fn prov_of(ctx: *const CERT_CONTEXT) -> Option<ProvInfo> {

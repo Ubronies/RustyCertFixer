@@ -47,8 +47,13 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
     }
     let mut ok = true;
     let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
-    let plan = plan_rename(&w, log);
-    ok &= apply(&w, plan, "rename", eff, log);
+    if w.incomplete.is_empty() {
+        let plan = plan_rename(&w, log);
+        ok &= apply(&w, plan, "rename", eff, log);
+    } else {
+        // непрочитанное хранилище не перепривязать: его ссылки на старое имя сломались бы
+        log(&format!("Переименование пропущено: не прочитано — {}", w.incomplete.join(", ")));
+    }
     let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
     if w.k_volume.is_none() {
         log("Установка пропущена: том диска K не определён");
@@ -67,7 +72,7 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
     if s.auto_delete {
         let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
         if w.incomplete.is_empty() {
-            ok &= apply(&w, plan_delete_expired(&w), "delete", eff, log);
+            ok &= apply(&w, plan_delete_expired(&w, log), "delete", eff, log);
         } else {
             // не видя всех хранилищ, нельзя решить, что безопасно удалять
             log(&format!("Удаление истёкших пропущено: не прочитано — {}", w.incomplete.join(", ")));
@@ -143,8 +148,16 @@ pub fn auto_lock(wait_ms: u32) -> Result<AutoLock, LockError> {
     }
 }
 
-/// Точка входа `--auto` / `--auto-logon`: мьютекс, настоящая система, журнал.
+/// Точка входа `--auto` / `--auto-logon`: мьютекс, настоящая система, журнал. Паника — в журнал, код 1.
 pub fn run_auto(trigger: AutoTrigger) -> i32 {
+    std::panic::catch_unwind(|| run_auto_inner(trigger)).unwrap_or_else(|p| {
+        let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        crate::applog::log(&format!("Авторежим: внутренняя ошибка, работа прервана: {msg}"));
+        1
+    })
+}
+
+fn run_auto_inner(trigger: AutoTrigger) -> i32 {
     let log = &mut |l: &str| crate::applog::log(l);
     // вход не теряем: ждём до 10 минут; ежедневный при занятом мьютексе пропускается
     let wait = if trigger == AutoTrigger::Logon { 600_000 } else { 0 };
@@ -159,7 +172,7 @@ pub fn run_auto(trigger: AutoTrigger) -> i32 {
             return 1;
         }
     };
-    let s = Settings::load();
+    let s = Settings::load_for_auto();
     if !s.auto {
         log("Авторежим выключен в настройках, ничего не делаю");
         return 0;

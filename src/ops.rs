@@ -52,8 +52,8 @@ pub trait Effects {
     fn store_add(&mut self, loc: &str, der: &[u8], prov: &ProvInfo) -> Result<(), String>;
     fn store_remove(&mut self, loc: &str, thumb: &[u8; 20]) -> Result<(), String>;
     fn reg_remove(&mut self, key_path: &str) -> Result<(), String>;
-    /// `loc_or_key`: SID, "LocalMachine" (ветка `My`) или `HKLM\...` (контейнер в реестре).
-    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String>;
+    /// Содержимое .reg ветки. `loc_or_key`: SID, "LocalMachine" (ветка `My`) или `HKLM\...` (контейнер в реестре).
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String>;
 }
 
 /// `FAT12\VOL_LABEL\FOLDER\ABCD` → `FAT12\VOL_LABEL`.
@@ -156,6 +156,13 @@ impl World {
         !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| self.wanted(ci)) && status(c, self.now, 0, false) == Status::Expired
     }
 
+    /// Действующий сертификат из хранилищ, привязанный к папке (продлённый на тот же ключ): папку не удаляем.
+    fn valid_link(&self, c: &Container) -> Option<&CertInfo> {
+        self.stores.iter().flat_map(|(_, cs)| cs)
+            .find(|s| s.cert.expires() >= self.now && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c)))
+            .map(|s| &s.cert)
+    }
+
     fn reg_deletable(&self, r: &RegContainer) -> bool {
         container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| self.wanted(ci) && ci.expires() < self.now)
     }
@@ -186,7 +193,10 @@ pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
             continue;
         };
         if name == c.name && folder == c.folder { continue; }
-        assert!(valid_folder(&folder) && valid_name(&name), "naming дал недопустимое имя: {folder} / {name}");
+        if !valid_folder(&folder) || !valid_name(&name) {
+            log(&format!("{}: правила дали недопустимое имя ({folder} / {name}), не переименовываю", c.folder));
+            continue;
+        }
         new_names.push(name.clone());
         new_folders.push(folder.clone());
         out.push(Action::Rename { dir: c.dir.clone(), new_folder: folder, new_name: name, old_name: c.name.clone() });
@@ -217,7 +227,7 @@ pub fn plan_install(w: &World, sid: Option<&str>) -> Vec<Action> {
 
 /// Правила «Откуда удаляем истёкший ключ». Порядок: Relink (пока старый контейнер цел),
 /// DeleteStoreCert, DeleteDir, DeleteRegContainer.
-pub fn plan_delete_expired(w: &World) -> Vec<Action> {
+pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let doomed: Vec<bool> = w.containers.iter().map(|c| w.deletable(c)).collect();
     let reg_doomed: Vec<bool> = w.reg.iter().map(|r| w.reg_deletable(r)).collect();
     let thumbs: HashSet<[u8; 20]> = w.containers.iter().zip(&doomed).filter(|(_, d)| **d).filter_map(|(c, _)| c.cert.as_ref())
@@ -256,10 +266,18 @@ pub fn plan_delete_expired(w: &World) -> Vec<Action> {
             if !removes.contains(&a) { removes.push(a); }
         }
     }
-    relinks.into_iter().chain(removes)
-        .chain(w.containers.iter().zip(&doomed).filter(|(_, d)| **d).map(|(c, _)| Action::DeleteDir { dir: c.dir.clone() }))
+    // истёкший сертификат из хранилищ убираем, а папку с действующей привязкой — нет
+    let dirs: Vec<Action> = w.containers.iter().zip(&doomed).filter(|(_, d)| **d).filter_map(|(c, _)| match w.valid_link(c) {
+        Some(v) => { log(&valid_link_text(&c.dir, v)); None }
+        None => Some(Action::DeleteDir { dir: c.dir.clone() }),
+    }).collect();
+    relinks.into_iter().chain(removes).chain(dirs)
         .chain(w.reg.iter().zip(&reg_doomed).filter(|(_, d)| **d).map(|r| Action::DeleteRegContainer { key_path: r.0.key_path.clone() }))
         .collect()
+}
+
+fn valid_link_text(dir: &Path, v: &CertInfo) -> String {
+    format!("папку {} не удаляю: к ней привязан действующий сертификат {}", dir.display(), hex(&v.thumbprint))
 }
 
 fn line(w: &World, a: &Action) -> String {
@@ -389,15 +407,6 @@ pub fn execute(w: &World, a: &[Action], action_name: &str, log: &mut dyn FnMut(&
     execute_with(w, a, action_name, log, &mut eff)
 }
 
-fn export(eff: &mut dyn Effects, what: &str) -> Result<Vec<u8>, String> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("rcf-{}-{n}.reg", std::process::id()));
-    let r = eff.export_branch(what, &tmp).and_then(|_| fs::read(&tmp).map_err(|e| e.to_string()));
-    let _ = fs::remove_file(&tmp);
-    r
-}
-
 pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn FnMut(&str), eff: &mut dyn Effects) -> Result<PathBuf, String> {
     if a.is_empty() { return Err("нет действий".into()); }
     // что изменится
@@ -441,7 +450,7 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     let mut map = vec![];
     let mut backed: HashSet<String> = HashSet::new();
     for (n, what) in locs.iter().map(String::as_str).chain(keys.iter().copied()).enumerate() {
-        match export(eff, what) {
+        match eff.export_branch(what) {
             Ok(bytes) => {
                 b.add_bytes(&format!("reg/{n}.reg"), &bytes).map_err(fail)?;
                 map.push(format!("reg/{n}.reg = {what}"));
@@ -492,7 +501,7 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
 
 fn check_child(w: &World, dir: &Path) -> Result<(), String> {
     let name = dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-    if dir.parent() != Some(w.root.as_path()) || name.is_empty() || name.eq_ignore_ascii_case("_RCF") || !dir.is_dir() {
+    if dir.parent() != Some(w.root.as_path()) || name.is_empty() || name.eq_ignore_ascii_case("_RCF") || !dir.is_dir() || crate::winsys::is_reparse(dir) {
         return Err(format!("{} — не папка контейнера в {}", dir.display(), w.root.display()));
     }
     Ok(())
@@ -502,6 +511,7 @@ fn delete_dir(w: &World, dir: &Path, failed: &HashSet<String>) -> Result<(), Str
     check_child(w, dir)?;
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     if !w.deletable(c) { return Err("ключ не истёк (или сертификат не из header.key) — не удаляю".into()); }
+    if let Some(v) = w.valid_link(c) { return Err(valid_link_text(dir, v)); }
     if failed.contains(&reader_fqcn(&w.root, &c.name).to_lowercase()) { return Err("пропущено: прошлый шаг этого контейнера не удался".into()); }
     // снимок мог устареть: перед удалением сверяем header.key на диске
     let thumb = c.cert.as_ref().map(|ci| ci.thumbprint);
@@ -687,7 +697,18 @@ impl Effects for RealEffects {
     fn reg_remove(&mut self, key_path: &str) -> Result<(), String> {
         crate::cpreg::remove(&RegContainer { key_path: key_path.into(), name: String::new(), cert: None })
     }
-    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String> {
+    /// reg.exe пишет в новую папку под `ProgramData\RCF\tmp` (не в общий Temp под угадываемым именем).
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> {
+        let dir = crate::winsys::fresh_tmp("reg")?;
+        let out = dir.join("export.reg");
+        let r = self.export_to(loc_or_key, &out).and_then(|()| fs::read(&out).map_err(|e| e.to_string()));
+        let _ = fs::remove_dir_all(&dir);
+        r
+    }
+}
+
+impl RealEffects {
+    fn export_to(&self, loc_or_key: &str, out: &Path) -> Result<(), String> {
         if loc_or_key.starts_with(r"HKLM\") {
             return crate::backup::export_reg(loc_or_key, out).map_err(|e| e.to_string());
         }

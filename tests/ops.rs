@@ -103,10 +103,10 @@ impl Effects for Fake {
         self.calls.push(format!("regrm {key_path}"));
         Ok(())
     }
-    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String> {
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> {
         self.calls.push(format!("export {loc_or_key}"));
         if self.fail_export == Some(loc_or_key) { return Err("куст занят".into()); }
-        fs::write(out, format!("fake {loc_or_key}")).map_err(|e| e.to_string())
+        Ok(format!("fake {loc_or_key}").into_bytes())
     }
 }
 
@@ -153,7 +153,7 @@ fn delete_never_touches_token_certs() {
         stored(cert(EXPIRED, 3), r"\\.\HDIMAGE\x"),
         StoredCert { cert: cert(EXPIRED, 4), prov: None },
     ])]);
-    assert_eq!(plan_delete_expired(&w), vec![]);
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![]);
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn delete_removes_orphan_fat12_certs() {
         ]),
         ("LocalMachine", vec![stored(cert(EXPIRED, 1), &reader_fqcn(r, "gone"))]),
     ]);
-    let got: HashSet<String> = plan_delete_expired(&w).iter().map(|a| format!("{a:?}")).collect();
+    let got: HashSet<String> = plan_delete_expired(&w, &mut |_| {}).iter().map(|a| format!("{a:?}")).collect();
     let want: HashSet<String> = [(S1, 1), (S1, 2), (S1, 3), ("LocalMachine", 1)]
         .iter().map(|(l, t)| format!("{:?}", Action::DeleteStoreCert { loc: l.to_string(), thumb: [*t; 20] })).collect();
     assert_eq!(got, want);
@@ -193,7 +193,7 @@ fn delete_keeps_valid() {
         stored(cert(EXPIRED, 2), &uniq("exp.000")),
         stored(cert(VALID, 7), &reader_fqcn(r, "gone")), // ссылка битая, но срок не вышел
     ])]);
-    assert_eq!(plan_delete_expired(&w), vec![
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![
         Action::DeleteStoreCert { loc: S1.into(), thumb: [2; 20] },
         Action::DeleteDir { dir: r.join("exp.000") },
     ]);
@@ -210,7 +210,7 @@ fn delete_primary_duplicate_relinks_to_copy() {
         cont(r, "c.000", "c", Some(cert(EXPIRED, 3)), true, false),
         cont(r, "d.000", "d", Some(cert(EXPIRED, 3)), true, true), // копия из .cer: на неё не перепривязываем
     ], vec![(S1, vec![stored(cert(EXPIRED, 2), &uniq("a.000")), stored(cert(EXPIRED, 3), &uniq("c.000"))])]);
-    assert_eq!(plan_delete_expired(&w), vec![
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![
         Action::Relink { thumb: [2; 20], old_fqcn: reader_fqcn(r, "a"), new_fqcn: reader_fqcn(r, "b") },
         Action::DeleteStoreCert { loc: S1.into(), thumb: [3; 20] },
         Action::DeleteDir { dir: r.join("a.000") },
@@ -317,7 +317,7 @@ fn execute_delete_removes_dir_and_cert() {
     ci.gost = true;
     let mut w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), &uniq("abcd.000"))])]);
     w.containers[0].cert.as_mut().unwrap().gost = true;
-    let a = plan_delete_expired(&w);
+    let a = plan_delete_expired(&w, &mut |_| {});
     assert_eq!(a.len(), 2, "{a:?}");
     let mut fake = Fake::new(r);
     let zip = execute_with(&w, &a, "delete", &mut |_| {}, &mut fake).unwrap();
@@ -412,7 +412,7 @@ fn execute_delete_same_cert_in_many_stores() {
     let ci = parse_der(&der).unwrap();
     let st = || vec![stored(ci.clone(), &uniq("abcd.000"))];
     let w = disk_world(r, &der, vec![(S1, st()), (S2, st()), ("LocalMachine", st())]);
-    let a = plan_delete_expired(&w);
+    let a = plan_delete_expired(&w, &mut |_| {});
     assert_eq!(a.len(), 4, "{a:?}");
     let mut fake = Fake::new(r);
     execute_with(&w, &a, "delete", &mut |_| {}, &mut fake).unwrap();
@@ -455,7 +455,7 @@ fn execute_delete_rechecks_header_on_disk() {
     let r = t.path();
     let der = make_cert(Spec { not_after: EXPIRED, ..Spec::default() });
     let w = disk_world(r, &der, vec![]);
-    let a = plan_delete_expired(&w);
+    let a = plan_delete_expired(&w, &mut |_| {});
     assert_eq!(a, vec![Action::DeleteDir { dir: r.join("abcd.000") }]);
     // после плана в папку положили другой (действующий) ключ
     let mut h = vec![1u8; 10];
@@ -597,4 +597,31 @@ fn install_keeps_existing_registry_link() {
     assert_eq!(plan_install(&w, None).len(), 1); // контейнера в реестре уже нет — ставим на K
     w.reg = vec![rcf::cpreg::RegContainer { key_path: r"HKLM\SOFTWARE\Crypto Pro\Settings\Keys\r1".into(), name: "r1".into(), cert: None }];
     assert_eq!(plan_install(&w, None), vec![]);
+}
+
+#[test]
+fn delete_keeps_folder_linked_to_renewed_cert() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    // в header.key — истёкший сертификат, но к этой же папке привязан продлённый (другой отпечаток)
+    let w = world(r, vec![cont(r, "exp.000", "exp", Some(cert(EXPIRED, 2)), true, false)], vec![(S1, vec![
+        stored(cert(EXPIRED, 2), &uniq("exp.000")),
+        stored(cert(VALID, 7), &uniq("exp.000")),
+    ])]);
+    let mut log = vec![];
+    assert_eq!(plan_delete_expired(&w, &mut |s| log.push(s.to_string())), vec![Action::DeleteStoreCert { loc: S1.into(), thumb: [2; 20] }]);
+    assert!(log.iter().any(|l| l.contains("exp.000") && l.contains("действующий сертификат") && l.contains(&"07".repeat(20))), "{log:?}");
+}
+
+#[test]
+fn execute_delete_dir_rechecks_valid_link() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: EXPIRED, ..Spec::default() });
+    let w = disk_world(r, &der, vec![(S1, vec![stored(cert(VALID, 7), &uniq("abcd.000"))])]);
+    let a = vec![Action::DeleteDir { dir: r.join("abcd.000") }];
+    let mut log = vec![];
+    assert!(execute_with(&w, &a, "delete", &mut |s| log.push(s.to_string()), &mut Fake::new(r)).is_err());
+    assert!(r.join("abcd.000").is_dir());
+    assert!(log.iter().any(|l| l.contains("действующий сертификат")), "{log:?}");
 }

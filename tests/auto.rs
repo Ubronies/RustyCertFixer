@@ -68,9 +68,7 @@ impl Effects for Fake {
         self.calls.push(format!("regrm {key_path}"));
         Ok(())
     }
-    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String> {
-        fs::write(out, format!("fake {loc_or_key}")).map_err(|e| e.to_string())
-    }
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> { Ok(format!("fake {loc_or_key}").into_bytes()) }
 }
 fn fake(root: &Path) -> Fake { Fake { root: root.into(), calls: vec![], fail_add: false } }
 
@@ -217,4 +215,18 @@ fn load_errors_other_than_no_k_give_1() {
     let mut n = 0;
     let mut gone = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::NoK) } };
     assert_eq!(run_daily_with(&settings(false), &mut gone, &mut fake(r), &mut |_| {}, &mut |_| false), 0);
+}
+
+#[test]
+fn daily_skips_rename_when_world_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "old.000", "oldname", VALID);
+    let mut f = fake(r);
+    let mut log = vec![];
+    let rc = run_daily_with(&settings(false), &mut || Ok(World { incomplete: vec!["профиль Иванов".into()], ..world(r, vec![], Some(VOL)) }),
+        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(r.join("old.000").is_dir(), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("Переименование пропущено") && l.contains("профиль Иванов")), "{log:#?}");
 }

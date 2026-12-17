@@ -55,7 +55,7 @@ fn enable_privileges() {
         // SAFETY: tp — корректная структура на одну привилегию
         unsafe { AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()); }
         if std::io::Error::last_os_error().raw_os_error() == Some(1300) {
-            eprintln!("привилегия {name} не назначена токену"); // ERROR_NOT_ALL_ASSIGNED
+            crate::applog::log(&format!("привилегия {name} не назначена токену")); // ERROR_NOT_ALL_ASSIGNED
         }
     }
     // SAFETY: токен открыт выше
@@ -71,7 +71,7 @@ impl Drop for Loaded {
     fn drop(&mut self) {
         self.key.take(); // сначала закрыть дескриптор, иначе выгрузка не пройдёт
         if let Err(rc) = unload(&self.name) {
-            eprintln!("куст {} не выгружен (код {rc})", self.name);
+            crate::applog::log(&format!("куст {} не выгружен (код {rc})", self.name));
         }
     }
 }

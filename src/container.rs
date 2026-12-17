@@ -15,14 +15,15 @@ pub struct Container {
 
 const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
 
-/// Только первый уровень; `_RCF` и папки без `name.key` пропускаются.
+/// Только первый уровень; `_RCF`, ссылки (junction, symlink) и папки без `name.key` пропускаются.
 pub fn scan(root: &Path) -> std::io::Result<Vec<Container>> {
     let rd = std::fs::read_dir(root)?;
     let mut out = vec![];
     for e in rd.flatten() {
         let dir = e.path();
         let folder = e.file_name().to_string_lossy().into_owned();
-        if !dir.is_dir() || folder.eq_ignore_ascii_case("_RCF") {
+        // ссылка увела бы удаление и переименование за пределы K
+        if !dir.is_dir() || folder.eq_ignore_ascii_case("_RCF") || crate::winsys::is_reparse(&dir) {
             continue;
         }
         if !dir.join("name.key").exists() { continue }

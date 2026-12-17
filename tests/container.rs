@@ -183,3 +183,16 @@ fn duplicates_ignore_cer_certs() {
     cs[1].cert_from_cer = true;
     assert!(duplicates(&cs).is_empty());
 }
+
+#[test]
+fn scan_skips_junctions() {
+    let t = tempfile::tempdir().unwrap();
+    let (root, out) = (t.path().join("k"), t.path().join("outside"));
+    fs::create_dir_all(&root).unwrap();
+    mk(&out, "real.000", "real", None, true);
+    let st = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J")
+        .arg(root.join("junc.000")).arg(out.join("real.000")).output().unwrap();
+    assert!(st.status.success(), "{st:?}");
+    assert!(root.join("junc.000").join("name.key").exists());
+    assert!(scan(&root).unwrap().is_empty());
+}

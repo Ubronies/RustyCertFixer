@@ -61,11 +61,13 @@ fn write_file(into: &Path, rel: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(&out, data).map_err(|e| format!("{}: {e}", out.display()))
 }
 
+/// Ссылки (junction, symlink) не копируются: увели бы за пределы выбранной папки.
 fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
         let e = e?;
         let to = dst.join(e.file_name());
+        if crate::winsys::is_reparse(&e.path()) { continue; }
         if e.file_type()?.is_dir() { copy_dir(&e.path(), &to)? } else { fs::copy(e.path(), &to)?; }
     }
     Ok(())
@@ -185,9 +187,8 @@ pub fn plan_import(w: &World, found: &[PathBuf]) -> (Vec<ImportItem>, Vec<String
             msgs.push(format!("{f}: уже есть на K"));
             continue;
         }
-        let d = cert.expires();
-        if d < w.now {
-            msgs.push(format!("{f}: истёк {:02}.{:02}.{}", d.day(), d.month() as u8, d.year()));
+        if cert.expires() < w.now {
+            msgs.push(format!("{f}: истёк {}", crate::view::date(cert.expires())));
             continue;
         }
         let complete = FILES.iter().all(|n| src.join(n).is_file());
