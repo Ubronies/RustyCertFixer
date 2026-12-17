@@ -101,15 +101,25 @@ impl Drop for AutoLock {
     }
 }
 
-/// Ждать мьютекс до `wait_ms`; None — занят дольше или не создан (причина в журнале).
-/// Брошенный мьютекс (упавший прошлый запуск) считается полученным.
-pub fn auto_lock(wait_ms: u32) -> Option<AutoLock> {
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockError {
+    /// Занят другим запуском дольше `wait_ms`.
+    Busy,
+    /// Мьютекс не создан или не открыт (причина и в журнале).
+    Other(String),
+}
+
+/// Ждать мьютекс до `wait_ms`. Брошенный мьютекс (упавший прошлый запуск) считается полученным.
+pub fn auto_lock(wait_ms: u32) -> Result<AutoLock, LockError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    let fail = |e: String| {
+        crate::applog::log(&format!("Мьютекс авторежима: {e}"));
+        Err(LockError::Other(e))
+    };
     // доступ SYSTEM и администраторам: окно (админ) открывает мьютекс, созданный задачей от SYSTEM
     let Some(sd) = crate::winsys::SecDesc::from_sddl("D:(A;;GA;;;SY)(A;;GA;;;BA)") else {
-        crate::applog::log("Мьютекс авторежима: дескриптор безопасности не создан");
-        return None;
+        return fail("дескриптор безопасности не создан".into());
     };
     let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
         nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
@@ -119,16 +129,16 @@ pub fn auto_lock(wait_ms: u32) -> Option<AutoLock> {
     // SAFETY: имя с нулём, sa и дескриптор живут до конца вызова
     let h = unsafe { CreateMutexW(&sa, 0, crate::winsys::wide(r"Global\RCF_auto").as_ptr()) };
     if h.is_null() {
-        crate::applog::log(&format!("Мьютекс авторежима не открыт: {}", std::io::Error::last_os_error()));
-        return None;
+        return fail(format!("не открыт: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: хэндл валиден
     match unsafe { WaitForSingleObject(h, wait_ms) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => Some(AutoLock(h)),
-        _ => {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(AutoLock(h)),
+        r => {
+            let err = std::io::Error::last_os_error();
             // SAFETY: хэндл наш, закрываем один раз
             unsafe { CloseHandle(h) };
-            None
+            if r == WAIT_TIMEOUT { Err(LockError::Busy) } else { fail(format!("ожидание не удалось: {err}")) }
         }
     }
 }
@@ -138,9 +148,16 @@ pub fn run_auto(trigger: AutoTrigger) -> i32 {
     let log = &mut |l: &str| crate::applog::log(l);
     // вход не теряем: ждём до 10 минут; ежедневный при занятом мьютексе пропускается
     let wait = if trigger == AutoTrigger::Logon { 600_000 } else { 0 };
-    let Some(_lock) = auto_lock(wait) else {
-        log("Авторежим: другой запуск RCF ещё идёт (или мьютекс недоступен), этот пропущен");
-        return 0;
+    let _lock = match auto_lock(wait) {
+        Ok(l) => l,
+        Err(LockError::Busy) => {
+            log("Авторежим: другой запуск RCF ещё идёт, этот пропущен");
+            return 0;
+        }
+        Err(LockError::Other(e)) => {
+            log(&format!("Авторежим пропущен: мьютекс недоступен ({e})"));
+            return 1;
+        }
     };
     let s = Settings::load();
     if !s.auto {

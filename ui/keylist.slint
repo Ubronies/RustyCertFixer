@@ -109,6 +109,8 @@ export component KeyList inherits Rectangle {
                             text: y.label;
                             font-size: 11px;
                             color: Theme.ink-3;
+                            // под плашкой «сегодня» год не пишем
+                            visible: abs(y.mid - root.today) * head-track.width > pill.width / 2 + self.width / 2 + 4px;
                         }
                         Rectangle {
                             x: root.today * head-track.width - 1px;
@@ -142,6 +144,8 @@ export component KeyList inherits Rectangle {
                 height: 50px;
                 background: i == root.current || r.checked ? Theme.row-sel : row-touch.has-hover ? Theme.row-hover : transparent;
                 if i == root.current: Rectangle { x: 0; width: 3px; background: Theme.seal; }
+                // фокус с клавиатуры: рамка вокруг выбранной строки
+                if i == root.current && kbd.has-focus: Rectangle { border-width: 2px; border-color: Theme.seal; }
                 row-touch := TouchArea { clicked => { kbd.focus(); root.row-clicked(i); } }
                 HorizontalLayout {
                     padding-left: Cols.pad-l;
@@ -188,6 +192,8 @@ export component KeyList inherits Rectangle {
         color: Theme.ink-3;
         horizontal-alignment: center;
     }
+
+    if kbd.has-focus && root.current < 0: Rectangle { border-width: 2px; border-color: Theme.seal; }
 
     // стрелки — по строкам, пробел — флажок
     kbd := FocusScope {

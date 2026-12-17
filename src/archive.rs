@@ -142,6 +142,26 @@ fn extract_rar(path: &Path, into: &Path) -> Result<(), String> {
 fn is_container(d: &Path) -> bool { d.join("header.key").is_file() && d.join("name.key").is_file() }
 
 /// В найденный контейнер не заходим: его `backup (n)` — не отдельный контейнер.
+/// Временная папка импорта (там распакованные закрытые ключи): удаляется при Drop, в каком бы потоке
+/// и каким бы путём ни кончился импорт — отмена, ошибка, паника, закрытие окна.
+pub struct TmpDir(PathBuf);
+
+impl TmpDir {
+    pub fn new(p: PathBuf) -> TmpDir { TmpDir(p) }
+    pub fn path(&self) -> &Path { &self.0 }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+/// Остатки прошлых импортов `<root>\_RCF\tmp\import-*` (процесс упал или его убили). Возвращает, сколько удалено.
+pub fn sweep_import_tmp(root: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(root.join("_RCF").join("tmp")) else { return 0 };
+    rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("import-") && e.path().is_dir())
+        .filter(|e| fs::remove_dir_all(e.path()).is_ok()).count()
+}
+
 pub fn find_containers(dir: &Path) -> Vec<PathBuf> {
     if is_container(dir) { return vec![dir.to_path_buf()]; }
     let mut subs: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten()

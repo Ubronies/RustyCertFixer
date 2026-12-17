@@ -202,13 +202,67 @@ fn plan_filtered_to_selection() {
     let w = World { stores: vec![("S-1".into(), vec![link(&e1, "e1-name"), link(&e2, "e2-name")])], ..w };
     let plan = plan_delete_expired(&w);
     assert_eq!(plan.len(), 4, "{plan:?}");
-    let only1 = for_selection(&w, plan.clone(), &[0]);
+    let only1 = for_scope(&w, plan.clone(), &Scope::Checked(vec![0]));
     assert_eq!(only1, vec![
         Action::DeleteStoreCert { loc: "S-1".into(), thumb: [1; 20] },
         Action::DeleteDir { dir: r.join("e1") },
     ]);
-    assert_eq!(for_selection(&w, plan.clone(), &[0, 1, 2]), plan, "все строки — план целиком");
-    assert!(for_selection(&w, plan, &[2]).is_empty());
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::All), plan, "все ключи — план целиком");
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::One(1)).len(), 2);
+    assert!(for_scope(&w, plan, &Scope::Shown(vec![2])).is_empty());
+}
+
+#[test]
+fn orphans_relink_duplicates_and_registry_only_where_they_belong() {
+    use rcf::cpreg::RegContainer;
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let (a, b) = (cert(datetime!(2025-01-01 0:00 UTC), None, 1), cert(datetime!(2025-01-01 0:00 UTC), None, 2));
+    let w = World {
+        reg: vec![
+            RegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\a".into(), name: "a".into(), cert: Some(a.clone()) },
+            RegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\orphan".into(), name: "orphan".into(), cert: Some(cert(datetime!(2025-01-01 0:00 UTC), None, 9)) },
+        ],
+        ..world(r, vec![
+            cont(r, "a1", Some(a.clone()), true, false),
+            cont(r, "a2", Some(a.clone()), true, false), // дубль a1
+            cont(r, "b", Some(b), true, false),
+        ], vec![])
+    };
+    let plan = vec![
+        Action::Relink { thumb: [1; 20], old_fqcn: "x".into(), new_fqcn: "y".into() },
+        Action::DeleteStoreCert { loc: "S-1".into(), thumb: [7; 20] }, // сертификат без папки на K
+        Action::DeleteDir { dir: r.join("a1") },
+        Action::DeleteDir { dir: r.join("a2") },
+        Action::DeleteDir { dir: r.join("b") },
+        Action::DeleteRegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\a".into() },
+        Action::DeleteRegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\orphan".into() },
+    ];
+    // отмечен один из дублей: его папка, перепривязка и контейнер в реестре по отпечатку; папка дубля — нет
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::Checked(vec![0])), vec![plan[0].clone(), plan[2].clone(), plan[5].clone()]);
+    // показаны все строки, но фильтр включён: сироты (сертификат без папки, чужой контейнер в реестре) не входят
+    let shown = for_scope(&w, plan.clone(), &Scope::Shown(vec![0, 1, 2]));
+    assert!(!shown.contains(&plan[1]) && !shown.contains(&plan[6]), "{shown:?}");
+    assert_eq!(shown.len(), 5);
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::All).len(), 7);
+}
+
+#[test]
+fn scope_texts() {
+    let t = tempfile::tempdir().unwrap();
+    let w = world(t.path(), vec![cont(t.path(), "a", None, true, false), cont(t.path(), "b", None, true, false)], vec![]);
+    assert_eq!(scope(vec![1], vec![0, 1], true), Scope::Checked(vec![1]));
+    assert_eq!(scope(vec![], vec![0], true), Scope::Shown(vec![0]));
+    assert_eq!(scope(vec![], vec![0, 1], false), Scope::All);
+    assert_eq!(scope_line(&w, &Scope::Checked(vec![1])), "Область: отмеченные — 1");
+    assert_eq!(scope_line(&w, &Scope::Shown(vec![0, 1])), "Область: показанные по фильтру — 2");
+    assert_eq!(scope_line(&w, &Scope::All), "Область: все ключи, включая сертификаты без папки на K");
+    assert_eq!(scope_line(&w, &Scope::One(1)), "Область: ключ b");
+    assert_eq!(footer_text(&Scope::Checked(vec![0, 1])), "Выбрано 2");
+    assert_eq!(footer_text(&Scope::Shown(vec![0])), "Ничего не отмечено — действие для показанных (1)");
+    assert_eq!(footer_text(&Scope::All), "Ничего не отмечено — действие для всех");
+    assert_eq!(scope_indices(&w, &Scope::All), vec![0, 1]);
+    assert_eq!(scope_indices(&w, &Scope::One(1)), vec![1]);
 }
 
 #[test]

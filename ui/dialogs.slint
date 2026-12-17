@@ -2,17 +2,18 @@
 import { ScrollView, SpinBox } from "std-widgets.slint";
 import { Theme, Btn, CheckRow } from "theme.slint";
 
-component Scrim inherits Rectangle {
+// Затемнение и перехват клавиатуры: фокус-область — предок карточки, поэтому Tab и Enter,
+// не принятые полями внутри, сюда и всплывают и до окна позади не доходят. Esc закрывает.
+component Modal inherits FocusScope {
     callback dismiss;
-    background: Theme.ink.with-alpha(0.35);
-    TouchArea { }
-    FocusScope {
-        init => { self.focus(); }
-        key-pressed(e) => {
-            if e.text == Key.Escape { root.dismiss(); return accept; }
-            reject
-        }
+    init => { self.focus(); }
+    key-pressed(e) => {
+        if e.text == Key.Escape { root.dismiss(); }
+        accept
     }
+    Rectangle { background: Theme.ink.with-alpha(0.35); }
+    TouchArea { }
+    @children
 }
 
 export component ConfirmDialog inherits Rectangle {
@@ -30,69 +31,71 @@ export component ConfirmDialog inherits Rectangle {
     callback run;
     callback cancel;
 
-    Scrim { dismiss => { root.cancel(); } }
+    Modal {
+        dismiss => { root.cancel(); }
 
-    card := Rectangle {
-        width: min(640px, root.width - 80px);
-        height: min(lay.preferred-height, root.height - 80px);
-        background: Theme.paper;
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: Theme.line;
-        drop-shadow-blur: 30px;
-        drop-shadow-offset-y: 12px;
-        drop-shadow-color: Theme.ink.with-alpha(0.25);
+        card := Rectangle {
+            width: min(640px, root.width - 80px);
+            height: min(lay.preferred-height, root.height - 80px);
+            background: Theme.paper;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 30px;
+            drop-shadow-offset-y: 12px;
+            drop-shadow-color: Theme.ink.with-alpha(0.25);
 
-        lay := VerticalLayout {
-            padding: 22px;
-            spacing: 12px;
-            Text { text: root.title; font-family: Theme.display; font-size: 18px; color: Theme.ink; wrap: word-wrap; }
-            if root.body != "": Rectangle {
-                vertical-stretch: 1;
-                min-height: min(body-text.preferred-height + 16px, 80px);
-                preferred-height: min(body-text.preferred-height + 16px, 340px);
-                background: Theme.chrome;
-                border-radius: 6px;
-                ScrollView {
-                    VerticalLayout {
-                        padding: 8px;
-                        body-text := Text {
-                            text: root.body;
-                            font-family: Theme.mono;
-                            font-size: 12px;
-                            color: Theme.ink;
-                            wrap: word-wrap;
+            lay := VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+                Text { text: root.title; font-family: Theme.display; font-size: 18px; color: Theme.ink; wrap: word-wrap; }
+                if root.body != "": Rectangle {
+                    vertical-stretch: 1;
+                    min-height: min(body-text.preferred-height + 16px, 80px);
+                    preferred-height: min(body-text.preferred-height + 16px, 340px);
+                    background: Theme.chrome;
+                    border-radius: 6px;
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 8px;
+                            body-text := Text {
+                                text: root.body;
+                                font-family: Theme.mono;
+                                font-size: 12px;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                            }
                         }
                     }
                 }
-            }
-            for c[i] in root.choices: Rectangle {
-                height: 32px;
-                border-radius: 6px;
-                background: i == root.choice ? Theme.seal-bg : ct.has-hover ? Theme.row-hover : transparent;
-                ct := TouchArea { clicked => { root.choice = i; } }
+                for c[i] in root.choices: Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: i == root.choice ? Theme.seal-bg : ct.has-hover ? Theme.row-hover : transparent;
+                    ct := TouchArea { clicked => { root.choice = i; } }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 14px; height: 14px; border-radius: 7px;
+                                border-width: i == root.choice ? 4px : 1.5px;
+                                border-color: i == root.choice ? Theme.seal : Theme.ink-3;
+                            }
+                        }
+                        Text { text: c; vertical-alignment: center; color: Theme.ink; overflow: elide; }
+                    }
+                }
+                if root.warn != "": Text { text: root.warn; color: Theme.dead; wrap: word-wrap; }
+                if root.zip != "": Text { text: "Копия до изменений: \{root.zip}"; color: Theme.ink-2; wrap: word-wrap; }
                 HorizontalLayout {
-                    padding-left: 10px;
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 14px; height: 14px; border-radius: 7px;
-                            border-width: i == root.choice ? 4px : 1.5px;
-                            border-color: i == root.choice ? Theme.seal : Theme.ink-3;
-                        }
-                    }
-                    Text { text: c; vertical-alignment: center; color: Theme.ink; overflow: elide; }
+                    alignment: end;
+                    spacing: 8px;
+                    padding-top: 6px;
+                    Btn { text: root.can-run ? "Отмена" : "Закрыть"; clicked => { root.cancel(); } }
+                    if root.can-run: Btn { text: root.run-text; main: true; clicked => { root.run(); } }
                 }
-            }
-            if root.warn != "": Text { text: root.warn; color: Theme.dead; wrap: word-wrap; }
-            if root.zip != "": Text { text: "Копия до изменений: \{root.zip}"; color: Theme.ink-2; wrap: word-wrap; }
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                padding-top: 6px;
-                Btn { text: root.can-run ? "Отмена" : "Закрыть"; clicked => { root.cancel(); } }
-                if root.can-run: Btn { text: root.run-text; main: true; clicked => { root.run(); } }
             }
         }
     }
@@ -107,44 +110,46 @@ export component SettingsDialog inherits Rectangle {
     callback save;
     callback cancel;
 
-    Scrim { dismiss => { root.cancel(); } }
+    Modal {
+        dismiss => { root.cancel(); }
 
-    Rectangle {
-        width: 480px;
-        height: lay.preferred-height;
-        background: Theme.paper;
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: Theme.line;
-        drop-shadow-blur: 30px;
-        drop-shadow-offset-y: 12px;
-        drop-shadow-color: Theme.ink.with-alpha(0.25);
-        lay := VerticalLayout {
-            padding: 22px;
-            spacing: 16px;
-            Text { text: "Настройки"; font-family: Theme.display; font-size: 18px; color: Theme.ink; }
-            CheckRow {
-                text: "Обрабатывать ключи автоматически";
-                hint: "Каждый день в 03:00 и при входе пользователя: имена, установка, проверка отзыва";
-                checked <=> root.auto;
-            }
-            CheckRow {
-                text: "Удалять истёкшие автоматически";
-                hint: "Перед удалением всегда сохраняется zip-копия";
-                checked <=> root.auto-delete;
-            }
-            CheckRow { text: "Обновлять программу автоматически"; checked <=> root.auto-update; }
-            HorizontalLayout {
-                spacing: 12px;
-                Text { text: "«Скоро истекает» — за сколько дней"; vertical-alignment: center; color: Theme.ink; horizontal-stretch: 1; }
-                SpinBox { width: 110px; minimum: 1; maximum: 365; value <=> root.days; }
-            }
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
-                padding-top: 6px;
-                Btn { text: "Отмена"; clicked => { root.cancel(); } }
-                Btn { text: "Сохранить"; main: true; enabled: root.can-save; clicked => { root.save(); } }
+        Rectangle {
+            width: 480px;
+            height: lay.preferred-height;
+            background: Theme.paper;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 30px;
+            drop-shadow-offset-y: 12px;
+            drop-shadow-color: Theme.ink.with-alpha(0.25);
+            lay := VerticalLayout {
+                padding: 22px;
+                spacing: 16px;
+                Text { text: "Настройки"; font-family: Theme.display; font-size: 18px; color: Theme.ink; }
+                CheckRow {
+                    text: "Обрабатывать ключи автоматически";
+                    hint: "Каждый день в 03:00 и при входе пользователя: имена, установка, проверка отзыва";
+                    checked <=> root.auto;
+                }
+                CheckRow {
+                    text: "Удалять истёкшие автоматически";
+                    hint: "Перед удалением всегда сохраняется zip-копия";
+                    checked <=> root.auto-delete;
+                }
+                CheckRow { text: "Обновлять программу автоматически"; checked <=> root.auto-update; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text { text: "«Скоро истекает» — за сколько дней"; vertical-alignment: center; color: Theme.ink; horizontal-stretch: 1; }
+                    SpinBox { width: 110px; minimum: 1; maximum: 365; value <=> root.days; }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    padding-top: 6px;
+                    Btn { text: "Отмена"; clicked => { root.cancel(); } }
+                    Btn { text: "Сохранить"; main: true; enabled: root.can-save; clicked => { root.save(); } }
+                }
             }
         }
     }

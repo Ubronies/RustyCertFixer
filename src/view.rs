@@ -181,11 +181,57 @@ pub fn rename_preview(plan: &[Action], c: &Container) -> Option<RenamePreview> {
     })
 }
 
-/// Действия плана, касающиеся выбранных контейнеров (по папке и отпечатку). Выбраны все — план целиком:
-/// в нём есть и то, что ни к одной строке не относится (сертификаты без папки, контейнеры в реестре).
-pub fn for_selection(w: &World, plan: Vec<Action>, sel: &[usize]) -> Vec<Action> {
-    let sel: HashSet<usize> = sel.iter().copied().filter(|&i| i < w.containers.len()).collect();
-    if sel.len() == w.containers.len() { return plan; }
+/// К чему применяется действие.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// отмеченные флажком (индексы `World::containers`)
+    Checked(Vec<usize>),
+    /// ничего не отмечено, включён фильтр или поиск: показанные строки
+    Shown(Vec<usize>),
+    /// одна строка (кнопка в карточке)
+    One(usize),
+    /// ничего не отмечено и показано всё: план целиком
+    All,
+}
+
+/// `checked` — отмеченные (окно снимает флажки со скрытых фильтром строк), `filtered` — включён фильтр или поиск.
+pub fn scope(checked: Vec<usize>, shown: Vec<usize>, filtered: bool) -> Scope {
+    if !checked.is_empty() { Scope::Checked(checked) } else if filtered { Scope::Shown(shown) } else { Scope::All }
+}
+
+pub fn scope_indices(w: &World, s: &Scope) -> Vec<usize> {
+    match s {
+        Scope::Checked(v) | Scope::Shown(v) => v.clone(),
+        Scope::One(i) => vec![*i],
+        Scope::All => (0..w.containers.len()).collect(),
+    }
+}
+
+/// Первая строка подтверждения.
+pub fn scope_line(w: &World, s: &Scope) -> String {
+    match s {
+        Scope::Checked(v) => format!("Область: отмеченные — {}", v.len()),
+        Scope::Shown(v) => format!("Область: показанные по фильтру — {}", v.len()),
+        Scope::One(i) => format!("Область: ключ {}", w.containers.get(*i).map_or("", |c| c.folder.as_str())),
+        Scope::All => "Область: все ключи, включая сертификаты без папки на K".into(),
+    }
+}
+
+/// Надпись внизу слева.
+pub fn footer_text(s: &Scope) -> String {
+    match s {
+        Scope::Checked(v) => format!("Выбрано {}", v.len()),
+        Scope::One(_) => "Выбрано 1".into(),
+        Scope::Shown(v) => format!("Ничего не отмечено — действие для показанных ({})", v.len()),
+        Scope::All => "Ничего не отмечено — действие для всех".into(),
+    }
+}
+
+/// Действия плана в области. Только `All` берёт и то, что ни к одной строке не относится
+/// (сертификаты без папки на K, контейнеры в реестре без пары на K); остальное — по папке и отпечатку строк.
+pub fn for_scope(w: &World, plan: Vec<Action>, s: &Scope) -> Vec<Action> {
+    if *s == Scope::All { return plan; }
+    let sel: Vec<usize> = scope_indices(w, s).into_iter().filter(|&i| i < w.containers.len()).collect();
     let dirs: HashSet<&PathBuf> = sel.iter().map(|&i| &w.containers[i].dir).collect();
     let thumbs: HashSet<[u8; 20]> = sel.iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| c.thumbprint).collect();
     plan.into_iter().filter(|a| match a {

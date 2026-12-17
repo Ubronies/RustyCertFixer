@@ -54,6 +54,7 @@ impl Drop for Key {
 }
 
 /// Открыть раздел; Err — код Win32.
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "HKEY — непрозрачный дескриптор, мы его не разыменовываем; неверный проверяет сама Windows и возвращает код ошибки")]
 pub fn reg_open(root: HKEY, path: &str, access: u32) -> Result<Key, u32> {
     let mut k: HKEY = std::ptr::null_mut();
     // SAFETY: строка с нулём, k — выходной дескриптор
@@ -62,6 +63,7 @@ pub fn reg_open(root: HKEY, path: &str, access: u32) -> Result<Key, u32> {
 }
 
 /// Открыть раздел, создав при отсутствии.
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "HKEY — непрозрачный дескриптор, мы его не разыменовываем; неверный проверяет сама Windows и возвращает код ошибки")]
 pub fn reg_create(root: HKEY, path: &str, access: u32) -> Result<Key, u32> {
     let mut k: HKEY = std::ptr::null_mut();
     // SAFETY: строка с нулём, k — выходной дескриптор, остальное необязательно
@@ -72,6 +74,7 @@ pub fn reg_create(root: HKEY, path: &str, access: u32) -> Result<Key, u32> {
 }
 
 /// Имена подразделов.
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "HKEY — непрозрачный дескриптор, мы его не разыменовываем; неверный проверяет сама Windows и возвращает код ошибки")]
 pub fn reg_subkeys(k: HKEY) -> Vec<String> {
     let mut out = vec![];
     for i in 0.. {
@@ -88,6 +91,7 @@ pub fn reg_subkeys(k: HKEY) -> Vec<String> {
 }
 
 /// Имена значений.
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "HKEY — непрозрачный дескриптор, мы его не разыменовываем; неверный проверяет сама Windows и возвращает код ошибки")]
 pub fn reg_value_names(k: HKEY) -> Vec<String> {
     let mut out = vec![];
     for i in 0.. {
@@ -104,6 +108,7 @@ pub fn reg_value_names(k: HKEY) -> Vec<String> {
 }
 
 /// Значение: (тип, байты).
+#[allow(clippy::not_unsafe_ptr_arg_deref, reason = "HKEY — непрозрачный дескриптор, мы его не разыменовываем; неверный проверяет сама Windows и возвращает код ошибки")]
 pub fn reg_get(k: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
     let n = wide(name);
     let (mut ty, mut len) = (0u32, 0u32);
@@ -119,17 +124,8 @@ pub fn reg_get(k: HKEY, name: &str) -> Option<(u32, Vec<u8>)> {
 /// Строковое значение (REG_SZ/EXPAND_SZ) без завершающих нулей.
 pub fn reg_get_string(k: HKEY, name: &str) -> Option<String> {
     let (_, b) = reg_get(k, name)?;
-    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let w: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     Some(String::from_utf16_lossy(&w).trim_end_matches('\0').to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn wide_nul_terminated() {
-        assert_eq!(super::wide("Aя"), vec![0x41, 0x44F, 0]);
-        assert_eq!(super::wide(""), vec![0]);
-    }
 }
 
 /// `<ProgramData>\RCF` через SHGetKnownFolderPath, без доверия переменным окружения.
@@ -227,5 +223,14 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         })();
         CloseClipboard();
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn wide_nul_terminated() {
+        assert_eq!(super::wide("Aя"), vec![0x41, 0x44F, 0]);
+        assert_eq!(super::wide(""), vec![0]);
     }
 }

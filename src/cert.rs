@@ -49,7 +49,7 @@ const OID_UNSTRUCTURED: &str = "1.2.840.113549.1.9.2";
 /// Значение атрибута: BMPString — UTF-16BE, остальное (UTF8/Printable/Numeric/IA5) — байты как текст.
 fn attr_text(any: &x509_parser::der_parser::asn1_rs::Any) -> String {
     if any.tag().0 == 30 {
-        let u: Vec<u16> = any.data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = any.data.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
         String::from_utf16_lossy(&u)
     } else {
         String::from_utf8_lossy(any.data).into_owned()

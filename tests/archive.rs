@@ -276,7 +276,7 @@ fn import_copies_names_and_installs() {
     let c = mk(&src, "weird name", &d, true);
     fs::write(c.join("a.backup"), b"bk").unwrap();
     let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
-    let (items, _) = plan_import(&w, &[c.clone()]);
+    let (items, _) = plan_import(&w, std::slice::from_ref(&c));
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     let mut log = vec![];
     let zip = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap();
@@ -339,7 +339,7 @@ fn import_failed_leaves_nothing_on_k() {
     fs::create_dir_all(&root).unwrap();
     let c = mk(&src, "k", &der(VALID), true);
     let w = world(&root, vec![]);
-    let (items, _) = plan_import(&w, &[c.clone()]);
+    let (items, _) = plan_import(&w, std::slice::from_ref(&c));
     fs::remove_dir_all(&c).unwrap(); // источник исчез до копирования
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     assert!(import_with(&w, &items, &mut |_| {}, &mut eff).is_err());
@@ -451,4 +451,24 @@ fn item_is_skipped_when_no_folder_name_left() {
     let e = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap_err();
     assert!(e.contains("ничего не скопировано"), "{e}");
     assert!(log.iter().any(|m| m.contains("не удалось подобрать имя")), "{log:?}");
+}
+
+#[test]
+fn tmp_dir_removed_on_drop_and_leftovers_swept() {
+    let t = tempfile::tempdir().unwrap();
+    let tmp = t.path().join("_RCF").join("tmp");
+    let p = tmp.join("import-20261217-120000");
+    fs::create_dir_all(p.join("key.000")).unwrap();
+    fs::write(p.join("key.000").join("primary.key"), b"x").unwrap();
+    drop(TmpDir::new(p.clone()));
+    assert!(!p.exists());
+    drop(TmpDir::new(tmp.join("never-created"))); // нет папки — не ошибка
+
+    let left = tmp.join("import-20261216-030000");
+    fs::create_dir_all(&left).unwrap();
+    let other = tmp.join("Ivanov.000"); // не наш остаток (place() кладёт сюда на время копирования)
+    fs::create_dir_all(&other).unwrap();
+    assert_eq!(sweep_import_tmp(t.path()), 1);
+    assert!(!left.exists() && other.exists());
+    assert_eq!(sweep_import_tmp(&t.path().join("nope")), 0);
 }

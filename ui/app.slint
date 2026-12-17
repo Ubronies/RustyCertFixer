@@ -303,7 +303,7 @@ export component MainWindow inherits Window {
         auto-delete <=> root.s-auto-delete;
         auto-update <=> root.s-auto-update;
         days <=> root.s-days;
-        can-save: !root.demo && !root.busy;
+        can-save: !root.busy;
         save => { root.save-settings(); }
         cancel => { root.settings-visible = false; }
     }

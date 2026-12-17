@@ -1,6 +1,6 @@
 //! Окно: переносит `view.rs` в Slint и запускает работу в фоновых потоках. Логика «данные → вид» — в `view.rs`.
 use crate::{Details, KeyRow, MainWindow, YearMark};
-use rcf::archive::{self, ImportItem};
+use rcf::archive::{self, ImportItem, TmpDir};
 use rcf::keytest::KeyTest;
 use rcf::ops::{self, Action, World};
 use rcf::revoke::{self, Revocation};
@@ -20,13 +20,22 @@ use time::OffsetDateTime;
 const ROOT: &str = r"K:\";
 const AUTO_BUSY: &str = "Идёт автоматическая обработка, попробуйте позже";
 
+/// Мьютекс авторежима для меняющей работы; Err — текст для строки внизу.
+fn lock() -> Result<rcf::auto::AutoLock, String> {
+    rcf::auto::auto_lock(30_000).map_err(|e| match e {
+        rcf::auto::LockError::Busy => AUTO_BUSY.to_string(),
+        rcf::auto::LockError::Other(e) => format!("Мьютекс авторежима недоступен ({e}): действие не выполнено"),
+    })
+}
+
 /// Что ждёт «Выполнить» в окне подтверждения.
 enum Pending {
     Exec { action: &'static str, label: &'static str, plan: Vec<Action> },
-    Import { items: Vec<ImportItem>, tmp: PathBuf },
+    /// `tmp` удаляет распакованное, когда Pending выброшен (отмена, замена, закрытие окна) или импорт закончен
+    Import { items: Vec<ImportItem>, tmp: TmpDir },
     Token { list: Vec<TokenContainer> },
-    /// только сообщение; распакованное удаляется при закрытии
-    Info { tmp: Option<PathBuf> },
+    /// только сообщение; `_tmp` держится ради Drop
+    Info { _tmp: Option<TmpDir> },
 }
 
 #[derive(Default)]
@@ -45,6 +54,10 @@ struct State {
     current: Option<usize>,
     rows: Rc<VecModel<KeyRow>>,
     pending: Option<Pending>,
+    /// включён фильтр или поиск
+    filtered: bool,
+    /// идёт меняющая работа: окно не закрывается
+    mutating: bool,
 }
 
 thread_local! {
@@ -55,11 +68,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R { ST.with_borrow_mut(f) }
 
 fn rgb(c: u32) -> Color { Color::from_argb_encoded(0xFF00_0000 | c) }
 
-/// Строки к действию: отмеченные, а если ничего не отмечено — все видимые.
-fn selection(s: &State) -> Vec<usize> {
-    let Some(w) = &s.world else { return vec![] };
+/// Область действия: отмеченные (флажки со строк, скрытых фильтром, `refresh` снимает), иначе показанные или все.
+fn scope(s: &State) -> view::Scope {
+    let Some(w) = &s.world else { return view::Scope::Shown(vec![]) };
     let checked: Vec<usize> = (0..w.containers.len()).filter(|&i| s.checked.contains(&w.containers[i].dir)).collect();
-    if checked.is_empty() { s.visible.clone() } else { checked }
+    view::scope(checked, s.visible.clone(), s.filtered)
 }
 
 fn key_row(r: &view::RowView, checked: bool) -> KeyRow {
@@ -113,7 +126,7 @@ fn details(s: &State) -> Details {
     }
 }
 
-fn selected_text(s: &State) -> SharedString { format!("Выбрано {}", selection(s).len()).into() }
+fn selected_text(s: &State) -> SharedString { view::footer_text(&scope(s)).into() }
 
 /// Пересобрать таблицу, фильтры и карточку из снимка, фильтра и поиска.
 fn refresh(ui: &MainWindow) {
@@ -130,6 +143,10 @@ fn refresh(ui: &MainWindow) {
         let f = Filter::from_index(ui.get_filter().max(0) as usize);
         let q = ui.get_query();
         s.visible = (0..rows.len()).filter(|&i| f.has(statuses[i]) && view::matches_query(&w.containers[i], &q)).collect();
+        s.filtered = f != Filter::All || !q.trim().is_empty();
+        // отмеченное, но скрытое фильтром не должно незаметно попасть в действие
+        let shown: HashSet<&PathBuf> = s.visible.iter().map(|&i| &w.containers[i].dir).collect();
+        s.checked.retain(|d| shown.contains(d));
         s.rows.set_vec(s.visible.iter().map(|&i| key_row(&rows[i], s.checked.contains(&w.containers[i].dir))).collect::<Vec<_>>());
         ui.set_counts(ModelRc::new(VecModel::from(view::filter_counts(&statuses).map(|n| n as i32).to_vec())));
         ui.set_years(ModelRc::new(VecModel::from(ax.years().iter()
@@ -189,8 +206,10 @@ fn show(ui: &MainWindow, text: &str, err: bool) {
 }
 
 /// Работа в фоновом потоке; `done` — в потоке окна. Пока идёт, кнопки действий выключены.
-fn spawn<R: Send + 'static>(ui: &MainWindow, busy: &str, job: impl FnOnce() -> R + Send + 'static,
+/// `mutating` — работа меняет K или хранилища: пока идёт, окно не закрывается.
+fn spawn<R: Send + 'static>(ui: &MainWindow, busy: &str, mutating: bool, job: impl FnOnce() -> R + Send + 'static,
     done: impl FnOnce(&MainWindow, R) + Send + 'static) {
+    with(|s| s.mutating = mutating);
     ui.set_busy(true);
     ui.set_status_line(busy.into());
     ui.set_status_kind(1);
@@ -198,6 +217,7 @@ fn spawn<R: Send + 'static>(ui: &MainWindow, busy: &str, job: impl FnOnce() -> R
     std::thread::spawn(move || {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            with(|s| s.mutating = false);
             ui.set_busy(false);
             match r {
                 Ok(r) => done(&ui, r),
@@ -245,13 +265,13 @@ fn apply_load(ui: &MainWindow, r: Loaded) {
     }
 }
 
-fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и хранилища пользователей…", load, apply_load); }
+fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и хранилища пользователей…", false, load, apply_load); }
 
 /// Меняющая работа: мьютекс авторежима берётся и отпускается в этом же потоке, после работы снимок перечитывается.
 fn mutate(ui: &MainWindow, busy: &str, job: impl FnOnce(&World) -> Result<String, String> + Send + 'static) {
     let Some(w) = with(|s| s.world.clone()) else { return };
-    spawn(ui, busy, move || {
-        let Some(lock) = rcf::auto::auto_lock(30_000) else { return (Err(AUTO_BUSY.to_string()), None) };
+    spawn(ui, busy, true, move || {
+        let lock = match lock() { Ok(l) => l, Err(e) => return (Err(e), None) };
         let r = job(&w);
         let reloaded = load();
         drop(lock);
@@ -279,26 +299,27 @@ fn confirm(ui: &MainWindow, title: &str, body: &str, warn: &str, zip: &str, choi
     ui.set_confirm_run_text(run_text.into());
     ui.set_confirm_can_run(can_run);
     ui.set_confirm_visible(true);
-    with(|s| s.pending = Some(p));
+    if let Some(old) = with(|s| s.pending.replace(p)) { drop_off_thread(old); }
 }
 
-fn remove_tmp(tmp: PathBuf) { std::thread::spawn(move || { let _ = std::fs::remove_dir_all(tmp); }); }
+/// Выброшенное ожидание (и его распакованная папка) удаляется не в потоке окна.
+fn drop_off_thread(p: Pending) { std::thread::spawn(move || drop(p)); }
 
 /// План действия, сужённый до выбранных строк, — в подтверждение.
 fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, plan: impl FnOnce(&World, &[Action]) -> Vec<Action>, only: Option<usize>, empty: &str) {
-    let Some((w, plan)) = with(|s| {
+    let Some((w, plan, area)) = with(|s| {
         let w = s.world.clone()?;
-        let sel = only.map_or_else(|| selection(s), |i| vec![i]);
-        let p = view::for_selection(&w, plan(&w, &s.rename_plan), &sel);
-        Some((w, p))
+        let sc = only.map_or_else(|| scope(s), view::Scope::One);
+        let p = view::for_scope(&w, plan(&w, &s.rename_plan), &sc);
+        Some((w.clone(), p, view::scope_line(&w, &sc)))
     }) else { return };
-    if plan.is_empty() { return show(ui, empty, false); }
+    if plan.is_empty() { return show(ui, &format!("{empty}. {area}"), false); }
     let warn = if action.starts_with("delete") && !w.incomplete.is_empty() {
         format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", "))
     } else { String::new() };
     let n = plan.len();
     confirm(ui, &format!("{label}: {}", view::plural(n, "действие", "действия", "действий")),
-        &ops::describe(&w, &plan), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить", Pending::Exec { action, label, plan });
+        &format!("{area}\n\n{}", ops::describe(&w, &plan)), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить", Pending::Exec { action, label, plan });
 }
 
 fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
@@ -327,14 +348,12 @@ fn copy_from_token(w: &World, src: &TokenContainer) -> Result<String, String> {
 fn start_import(ui: &MainWindow, path: PathBuf) {
     let Some(w) = with(|s| s.world.clone()) else { return };
     let ts = now().format(time::macros::format_description!("[year][month][day]-[hour][minute][second]")).unwrap_or_default();
-    let tmp = w.root.join("_RCF").join("tmp").join(format!("import-{ts}"));
-    spawn(ui, "Распаковываю и ищу ключи…", move || {
-        let Some(_lock) = rcf::auto::auto_lock(30_000) else { return Err(AUTO_BUSY.to_string()) };
-        if let Err(e) = archive::extract(&path, &tmp) {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
-        let found = archive::find_containers(&tmp);
+    let tmp = TmpDir::new(w.root.join("_RCF").join("tmp").join(format!("import-{ts}")));
+    // tmp живёт в замыкании, затем в Pending: при любом исходе (ошибка, паника, отмена, закрытие) папка удаляется
+    spawn(ui, "Распаковываю и ищу ключи…", true, move || -> Result<_, String> {
+        let _lock = lock()?;
+        archive::extract(&path, tmp.path())?;
+        let found = archive::find_containers(tmp.path());
         let (items, msgs) = archive::plan_import(&w, &found);
         Ok((items, msgs, tmp))
     }, |ui, r| match r {
@@ -343,7 +362,7 @@ fn start_import(ui: &MainWindow, path: PathBuf) {
             show(ui, "", false);
             if items.is_empty() {
                 let body = if msgs.is_empty() { "В архиве не найдено ни одного контейнера".into() } else { msgs.join("\n") };
-                return confirm(ui, "Добавлять нечего", &body, "", "", vec![], "", Pending::Info { tmp: Some(tmp) });
+                return confirm(ui, "Добавлять нечего", &body, "", "", vec![], "", Pending::Info { _tmp: Some(tmp) });
             }
             let mut body: Vec<String> = items.iter().map(|i| format!("{}: {}, до {}{}",
                 i.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -380,12 +399,12 @@ fn wire_actions(ui: &MainWindow) {
         let ui = weak.unwrap();
         let mut certs: Vec<([u8; 20], Vec<u8>)> = with(|s| {
             let Some(w) = &s.world else { return vec![] };
-            selection(s).iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| (c.thumbprint, c.der.clone())).collect()
+            view::scope_indices(w, &scope(s)).iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| (c.thumbprint, c.der.clone())).collect()
         });
         certs.sort();
         certs.dedup_by(|a, b| a.0 == b.0);
         if certs.is_empty() { return show(&ui, "Нет сертификатов для проверки", false); }
-        spawn(&ui, &format!("Проверяю отзыв: {} серт.…", certs.len()), move || {
+        spawn(&ui, &format!("Проверяю отзыв: {} серт.…", certs.len()), false, move || {
             certs.into_iter().map(|(t, der)| (t, revoke::check(&der, 15_000))).collect::<Vec<_>>()
         }, |ui, res| {
             let revoked = res.iter().filter(|r| r.1 == Revocation::Revoked).count();
@@ -421,7 +440,7 @@ fn wire_actions(ui: &MainWindow) {
             let c = &w.containers[i];
             Some((rcf::container::reader_fqcn(&w.root, &c.name), rcf::store::prov_for(c.cert.as_ref()?, "").prov_type))
         })) else { return };
-        spawn(&ui, "Проверяю ключ: введите ПИН в окне КриптоПро…", move || rcf::keytest::test_key(&fqcn, prov_type), |ui, r| match r {
+        spawn(&ui, "Проверяю ключ: введите ПИН в окне КриптоПро…", false, move || rcf::keytest::test_key(&fqcn, prov_type), |ui, r| match r {
             KeyTest::Ok => show(ui, "Ключ открывается", false),
             KeyTest::WrongPin => show(ui, "Неверный ПИН", true),
             KeyTest::Cancelled => show(ui, "Проверка ключа отменена", false),
@@ -458,7 +477,7 @@ fn wire_actions(ui: &MainWindow) {
     });
     let weak = ui.as_weak();
     ui.on_add_token(move || {
-        spawn(&weak.unwrap(), "Ищу ключи на токенах…", rcf::token::list_token_containers, |ui, list| {
+        spawn(&weak.unwrap(), "Ищу ключи на токенах…", false, rcf::token::list_token_containers, |ui, list| {
             show(ui, "", false);
             if list.is_empty() { return show(ui, "Ключей на токенах не найдено: вставьте токен и повторите", false); }
             let choices = list.iter().map(|t| match &t.cert {
@@ -466,9 +485,10 @@ fn wire_actions(ui: &MainWindow) {
                 None => format!("{}: без сертификата", t.reader),
             }).collect();
             let root = with(|s| s.world.as_ref().map(|w| w.root.clone())).unwrap_or_else(|| PathBuf::from(ROOT));
-            confirm(ui, "Скопировать ключ с токена на K",
-                "КриптоПро спросит ПИН токена и пароль для копии. Копия получит имя по правилам и будет установлена всем пользователям.",
-                "", &view::backup_hint(&root, "install"), choices, "Скопировать", Pending::Token { list });
+            let body = format!("Отмеченный ниже контейнер будет скопирован с токена в {} под именем по правилам, \
+                затем установка всем пользователям, копия в {}.\nКриптоПро спросит ПИН токена и пароль для копии.",
+                root.display(), root.join("_RCF").join("backup").display());
+            confirm(ui, "Скопировать ключ с токена на K", &body, "", &view::backup_hint(&root, "install"), choices, "Скопировать", Pending::Token { list });
         });
     });
 
@@ -476,28 +496,29 @@ fn wire_actions(ui: &MainWindow) {
     ui.on_confirm_cancel(move || {
         let ui = weak.unwrap();
         ui.set_confirm_visible(false);
-        if let Some(Pending::Import { tmp, .. } | Pending::Info { tmp: Some(tmp) }) = with(|s| s.pending.take()) { remove_tmp(tmp); }
+        if let Some(p) = with(|s| s.pending.take()) { drop_off_thread(p); }
     });
     let weak = ui.as_weak();
     ui.on_confirm_run(move || {
         let ui = weak.unwrap();
         let choice = ui.get_confirm_choice().max(0) as usize;
         ui.set_confirm_visible(false);
-        let (Some(p), false) = with(|s| (s.pending.take(), s.demo)) else { return };
+        let Some(p) = with(|s| s.pending.take()) else { return };
+        if with(|s| s.demo) { return drop_off_thread(p); }
         match p {
             Pending::Exec { action, label, plan } => mutate(&ui, &format!("{label}…"), move |w| {
                 ops::execute(w, &plan, action, &mut log).map(|z| format!("Готово, копия: {}", z.display()))
             }),
             Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w| {
                 let r = archive::import(w, &items, &mut log);
-                let _ = std::fs::remove_dir_all(&tmp);
+                drop(tmp);
                 r.map(|z| format!("Готово, копия: {}", z.display()))
             }),
             Pending::Token { list } => {
-                let Some(src) = list.get(choice).cloned() else { return };
+                let Some(src) = list.into_iter().nth(choice) else { return };
                 mutate(&ui, "Копирую с токена: следуйте окнам КриптоПро…", move |w| copy_from_token(w, &src));
             }
-            Pending::Info { tmp } => if let Some(t) = tmp { remove_tmp(t) },
+            p @ Pending::Info { .. } => drop_off_thread(p),
         }
     });
 
@@ -515,7 +536,10 @@ fn wire_actions(ui: &MainWindow) {
     ui.on_save_settings(move || {
         let ui = weak.unwrap();
         let (old, demo) = with(|s| (s.settings.clone(), s.demo));
-        if demo { return; }
+        if demo {
+            ui.set_settings_visible(false);
+            return show(&ui, "Демо-режим: настройки не сохраняются", false);
+        }
         let new = Settings {
             auto: ui.get_s_auto(),
             auto_delete: ui.get_s_auto_delete(),
@@ -525,7 +549,7 @@ fn wire_actions(ui: &MainWindow) {
         ui.set_settings_visible(false);
         if new.auto == old.auto { return save_settings(&ui, new, None); }
         let want = new.auto;
-        spawn(&ui, if want { "Создаю задачи Планировщика…" } else { "Удаляю задачи Планировщика…" },
+        spawn(&ui, if want { "Создаю задачи Планировщика…" } else { "Удаляю задачи Планировщика…" }, true,
             move || rcf::task::task_set(want), move |ui, r| match r {
                 Ok(()) => save_settings(ui, new, None),
                 // авторежим остаётся как был, остальное сохраняем
@@ -558,9 +582,9 @@ pub fn run(demo: Option<(World, RevCache)>) {
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
         let ui = weak.unwrap();
-        if ui.get_busy() {
-            show(&ui, "Дождитесь окончания операции", true);
-            ui.set_status_kind(1);
+        // чтение и проверки можно бросить; меняющую работу — нет
+        if with(|s| s.mutating) {
+            show(&ui, "Дождитесь окончания операции: она меняет ключи", true);
             slint::CloseRequestResponse::KeepWindowShown
         } else {
             slint::CloseRequestResponse::HideWindow
@@ -579,7 +603,14 @@ pub fn run(demo: Option<(World, RevCache)>) {
             ui.set_status_line(r"03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip".into());
             refresh(&ui);
         }
-        None => start_load(&ui),
+        None => spawn(&ui, "Читаю диск K и хранилища пользователей…", false, || {
+            // распакованные ключи прошлых импортов, если окно тогда упало или его закрыли
+            let n = archive::sweep_import_tmp(Path::new(ROOT));
+            if n > 0 { log(&format!("Удалены остатки прошлых импортов: {n}")); }
+            load()
+        }, apply_load),
     }
     ui.run().unwrap();
+    // окно закрыто с открытым подтверждением: распакованное удаляется до выхода
+    drop(with(|s| s.pending.take()));
 }
