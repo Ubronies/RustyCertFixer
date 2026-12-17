@@ -131,10 +131,16 @@ impl World {
         })).map(|(l, _)| l.clone()).collect()
     }
 
-    /// В хранилище уже есть этот отпечаток с привязкой к другому считывателю (токен, флешка): не перезаписывать.
+    /// В хранилище уже есть этот отпечаток с привязкой к другому считывателю (токен, флешка) или к
+    /// существующему контейнеру в реестре: не перезаписывать. Ссылку на исчезнувший контейнер в реестре
+    /// установка переводит на K.
     fn foreign_copy(&self, loc: &str, thumb: &[u8; 20]) -> bool {
         self.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs).any(|s| {
-            s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| matches!(self.target(&p.container), Target::Foreign))
+            s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| match self.target(&p.container) {
+                Target::Foreign => true,
+                Target::Reg(n) => self.reg.iter().any(|r| r.name.to_lowercase() == n),
+                _ => false,
+            })
         })
     }
 
@@ -407,11 +413,33 @@ fn delete_dir(w: &World, dir: &Path, failed: &HashSet<String>) -> Result<(), Str
 
 fn prov_type(ci: &CertInfo) -> u32 { prov_for(ci, "").prov_type }
 
-/// Вернуть папке старое имя и name.key — старое содержимое.
+/// Вернуть папке старое имя и name.key — старое содержимое; что не вернулось — в тексте ошибки.
 fn undo(dir: &Path, new_dir: &Path, moved: bool, old_key: Option<&[u8]>) -> Result<(), String> {
-    if let Some(b) = old_key { let _ = fs::write(new_dir.join("name.key"), b); }
-    if moved { fs::rename(new_dir, dir).map_err(|e| format!("папку не вернуть ({e}): она теперь {}", new_dir.display()))?; }
-    Ok(())
+    let mut errs = vec![];
+    let nk = new_dir.join("name.key");
+    if let Some(b) = old_key && fs::read(&nk).ok().as_deref() != Some(b) && let Err(e) = fs::write(&nk, b) {
+        errs.push(format!("старый name.key не восстановлен ({e})"));
+    }
+    if moved && let Err(e) = fs::rename(new_dir, dir) {
+        errs.push(format!("папку не вернуть ({e}): она теперь {}", new_dir.display()));
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs.join(", ")) }
+}
+
+/// Ссылки на контейнер `c` с отпечатком `thumb`: все в копии и каждую КриптоПро узнаёт по `old_fqcn`/`old_unique`.
+/// Возвращает их число; иначе Err — ничего ещё не менялось.
+fn check_links(w: &World, c: &Container, thumb: &[u8; 20], old_fqcn: &str, old_unique: &str, backed: &HashSet<String>) -> Result<usize, String> {
+    let links: Vec<(&str, &StoredCert)> = w.stores.iter().flat_map(|(l, cs)| cs.iter().map(move |s| (l.as_str(), s)))
+        .filter(|(_, s)| s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| w.links_to(&p.container, c))).collect();
+    if let Some((l, _)) = links.iter().find(|(l, _)| !backed.contains(*l)) {
+        return Err(format!("хранилища {} нет в копии", w.loc_name(l)));
+    }
+    let hit = |s: &StoredCert| s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| same_container(&p.container, old_fqcn, old_unique));
+    let found = w.stores.iter().flat_map(|(_, cs)| cs).filter(|s| hit(s)).count();
+    if found != links.len() || links.iter().any(|(_, s)| !hit(s)) {
+        return Err(format!("ссылок на контейнер {}, по имени КриптоПро {old_unique} узнаётся {found}", links.len()));
+    }
+    Ok(links.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,21 +451,18 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     let ci = c.cert.as_ref().ok_or("нет сертификата")?;
     let old_fqcn = reader_fqcn(&w.root, old_name);
-    // все ссылки на контейнер: их хранилища должны быть в копии, а КриптоПро должен узнать каждую по уникальному имени
-    let links: Vec<(&str, &StoredCert)> = w.stores.iter().flat_map(|(l, cs)| cs.iter().map(move |s| (l.as_str(), s)))
-        .filter(|(_, s)| s.prov.as_ref().is_some_and(|p| w.links_to(&p.container, c))).collect();
-    if let Some((l, _)) = links.iter().find(|(l, _)| !backed.contains(*l)) {
-        return Err(format!("хранилища {} нет в копии — не переименовываю", w.loc_name(l)));
+    // при общем имени ссылки вида \\.\FAT12_K\<имя> не отличить — такой контейнер не трогаем
+    if !old_name.is_empty() { w.by_name(&old_fqcn)?; }
+    let linked = |s: &StoredCert| s.prov.as_ref().is_some_and(|p| w.links_to(&p.container, c));
+    let all = w.stores.iter().flat_map(|(_, cs)| cs);
+    if all.clone().any(|s| linked(s) && s.cert.thumbprint != ci.thumbprint) {
+        return Err("к контейнеру привязан другой сертификат — не переименовываю".into());
     }
-    let old_unique = if links.is_empty() { None } else {
+    let old_unique = if all.clone().any(linked) {
         let u = eff.unique_name(&old_fqcn, prov_type(ci))?;
-        let hit = |s: &StoredCert| s.prov.as_ref().is_some_and(|p| same_container(&p.container, &old_fqcn, &u));
-        let found = w.stores.iter().flat_map(|(_, cs)| cs).filter(|s| hit(s)).count();
-        if found != links.len() || links.iter().any(|(_, s)| !hit(s)) {
-            return Err(format!("ссылок на контейнер {}, по имени КриптоПро {u} узнаётся {found} — не переименовываю", links.len()));
-        }
+        check_links(w, c, &ci.thumbprint, &old_fqcn, &u, backed).map_err(|e| format!("{e} — не переименовываю"))?;
         Some(u)
-    };
+    } else { None };
     let new_dir = w.root.join(new_folder);
     let moved = new_folder != c.folder;
     if moved {
@@ -446,52 +471,62 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
     }
     let nk = new_dir.join("name.key");
     let old_bytes = fs::read(&nk).ok();
+    let back = |why: String| match undo(dir, &new_dir, moved, old_bytes.as_deref()) {
+        Ok(()) => format!("{why}, переименование отменено"),
+        Err(e2) => format!("{why}; откат не удался: {e2}"),
+    };
     if let Err(e) = fs::write(&nk, &key) {
-        undo(dir, &new_dir, moved, old_bytes.as_deref()).map_err(|e2| format!("name.key не записан ({e}), {e2}"))?;
-        return Err(format!("name.key не записан ({e}), папке возвращено старое имя"));
+        return Err(back(format!("name.key не записан ({e})")));
     }
     let Some(old_unique) = old_unique else { return Ok(()) };
-    let new_unique = match eff.unique_name(&reader_fqcn(&w.root, new_name), prov_type(ci)) {
-        Ok(u) => u,
-        Err(e) => {
-            undo(dir, &new_dir, moved, old_bytes.as_deref()).map_err(|e2| format!("новое имя КриптоПро не открыл ({e}), {e2}"))?;
-            return Err(format!("новое имя КриптоПро не открыл ({e}), переименование отменено"));
-        }
-    };
-    relink(w, eff, None, &old_fqcn, &old_unique, &new_unique, backed, log)
+    let new_unique = eff.unique_name(&reader_fqcn(&w.root, new_name), prov_type(ci))
+        .map_err(|e| back(format!("новое имя КриптоПро не открыл ({e})")))?;
+    relink(w, eff, &ci.thumbprint, &old_fqcn, &old_unique, &new_unique, backed, log).map_err(back)
 }
 
 fn relink_action(w: &World, eff: &mut dyn Effects, thumb: &[u8; 20], old_fqcn: &str, new_fqcn: &str,
                  backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    w.by_name(old_fqcn)?;
+    let old = w.by_name(old_fqcn)?;
     let new = w.by_name(new_fqcn)?;
     if new.cert_from_cer { return Err("сертификат копии взят из .cer и не сверен с ключом".into()); }
     let t = new.cert.as_ref().filter(|c| c.thumbprint == *thumb).map(prov_type).ok_or("у новой копии другой сертификат")?;
     let old_unique = eff.unique_name(old_fqcn, t)?;
+    if check_links(w, old, thumb, old_fqcn, &old_unique, backed)? == 0 {
+        return Err("ни одной ссылки на старый контейнер не нашлось".into());
+    }
     let new_unique = eff.unique_name(new_fqcn, t)?;
-    relink(w, eff, Some(thumb), old_fqcn, &old_unique, &new_unique, backed, log)
+    relink(w, eff, thumb, old_fqcn, &old_unique, &new_unique, backed, log)
 }
 
-/// Во всех известных хранилищах заменить привязку со старого контейнера на новый (тот же сертификат).
+/// Во всех известных хранилищах перевести ссылки сертификата `thumb` со старого контейнера на новый.
+/// Если хоть одна не перевелась — уже переведённые возвращаются на старую привязку, Err.
 #[allow(clippy::too_many_arguments)]
-fn relink(w: &World, eff: &mut dyn Effects, thumb: Option<&[u8; 20]>, old_fqcn: &str, old_unique: &str, new_unique: &str,
+fn relink(w: &World, eff: &mut dyn Effects, thumb: &[u8; 20], old_fqcn: &str, old_unique: &str, new_unique: &str,
           backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let (mut done, mut bad) = (0, 0);
+    let mut done: Vec<(&str, &StoredCert, &ProvInfo)> = vec![];
+    let mut bad = 0;
     for (loc, certs) in &w.stores {
         for s in certs {
             let Some(p) = &s.prov else { continue };
-            if thumb.is_some_and(|t| *t != s.cert.thumbprint) || !same_container(&p.container, old_fqcn, old_unique) { continue; }
+            if *thumb != s.cert.thumbprint || !same_container(&p.container, old_fqcn, old_unique) { continue; }
             let np = ProvInfo { container: new_unique.into(), prov_name: p.prov_name.clone(), prov_type: p.prov_type, key_spec: p.key_spec };
             let r = if backed.contains(loc) { eff.store_add(loc, &s.cert.der, &np) } else { Err("ветки нет в копии".into()) };
             match r {
-                Ok(()) => done += 1,
-                Err(e) => { bad += 1; log(&format!("Ссылка {} в {} не обновлена: {e}", hex(&s.cert.thumbprint), w.loc_name(loc))); }
+                Ok(()) => done.push((loc, s, p)),
+                Err(e) => { bad += 1; log(&format!("Ссылка {} в {} не обновлена: {e}", hex(thumb), w.loc_name(loc))); }
             }
         }
     }
-    if bad > 0 { Err(format!("{bad} ссылок не обновлено")) }
-    else if done == 0 && thumb.is_some() { Err("ни одной ссылки на старый контейнер не нашлось".into()) }
-    else { Ok(()) }
+    if done.is_empty() && bad == 0 { return Err("ни одной ссылки на старый контейнер не нашлось".into()); }
+    if bad == 0 { return Ok(()); }
+    let mut lost = 0;
+    for (loc, s, p) in done {
+        if let Err(e) = eff.store_add(loc, &s.cert.der, p) {
+            lost += 1;
+            log(&format!("Ссылка {} в {} не возвращена на старую: {e}", hex(thumb), w.loc_name(loc)));
+        }
+    }
+    Err(if lost == 0 { format!("{bad} ссылок не обновлено, обновлённые возвращены") } else { format!("{bad} ссылок не обновлено, {lost} не возвращено") })
 }
 
 fn install(w: &World, eff: &mut dyn Effects, sid: Option<&str>, thumb: &[u8; 20], fqcn: &str,

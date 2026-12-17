@@ -66,18 +66,32 @@ fn mk(root: &Path, folder: &str, name: &str, der: &[u8]) {
 }
 
 /// Записывающая подделка: ничего настоящего не трогает.
-struct Fake { root: PathBuf, calls: Vec<String>, fail_export: Option<&'static str> }
+struct Fake {
+    root: PathBuf,
+    calls: Vec<String>,
+    fail_export: Option<&'static str>,
+    /// номер вызова store_add (с 1), который вернёт ошибку
+    fail_add_at: Option<usize>,
+    adds: usize,
+    /// unique_name открывает только контейнер «oldname»
+    only_old_unique: bool,
+}
 impl Fake {
-    fn new(root: &Path) -> Self { Fake { root: root.into(), calls: vec![], fail_export: None } }
+    fn new(root: &Path) -> Self {
+        Fake { root: root.into(), calls: vec![], fail_export: None, fail_add_at: None, adds: 0, only_old_unique: false }
+    }
     fn mutations(&self) -> Vec<&String> { self.calls.iter().filter(|c| !c.starts_with("export")).collect() }
 }
 impl Effects for Fake {
     fn unique_name(&mut self, fqcn: &str, _t: u32) -> Result<String, String> {
         let name = fqcn.rsplit('\\').next().unwrap();
+        if self.only_old_unique && name != "oldname" { return Err("не открыть".into()); }
         scan(&self.root).unwrap().into_iter().find(|c| c.name == name).map(|c| uniq(&c.folder)).ok_or_else(|| "нет контейнера".into())
     }
     fn store_add(&mut self, loc: &str, _der: &[u8], prov: &ProvInfo) -> Result<(), String> {
         self.calls.push(format!("add {loc} {}", prov.container));
+        self.adds += 1;
+        if self.fail_add_at == Some(self.adds) { return Err("хранилище занято".into()); }
         Ok(())
     }
     fn store_remove(&mut self, loc: &str, thumb: &[u8; 20]) -> Result<(), String> {
@@ -249,7 +263,7 @@ fn execute_rename_rolls_back_folder_on_name_key_error() {
     let dirs: Vec<String> = fs::read_dir(r).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(dirs.len(), 2, "{dirs:?}"); // abcd.000 и _RCF
     assert_eq!(log.iter().filter(|l| l.starts_with("Ошибка")).count(), 1, "{log:?}");
-    assert!(log.iter().any(|l| l.contains("папке возвращено старое имя")), "{log:?}");
+    assert!(log.iter().any(|l| l.contains("name.key не записан") && l.contains("переименование отменено")), "{log:?}");
     assert!(fake.mutations().is_empty());
 }
 
@@ -432,4 +446,124 @@ fn execute_refuses_ambiguous_name() {
     let mut fake = Fake::new(r);
     assert!(execute_with(&w, &a, "install", &mut |_| {}, &mut fake).is_err());
     assert!(fake.mutations().is_empty());
+}
+
+fn two_on_disk(r: &Path, der: &[u8]) -> World {
+    mk(r, "a.000", "a", der);
+    mk(r, "b.000", "b", der);
+    world(r, scan(r).unwrap(), vec![])
+}
+
+#[test]
+fn execute_relink_partial_match_keeps_folder() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: EXPIRED, ..Spec::default() });
+    let ci = parse_der(&der).unwrap();
+    let mut w = two_on_disk(r, &der);
+    w.stores = vec![
+        (S1.into(), vec![stored(ci.clone(), &uniq("a.000"))]),
+        (S2.into(), vec![stored(ci.clone(), &format!(r"{VOL}\a.000\9999"))]), // КриптоПро так не назовёт
+    ];
+    let a = vec![
+        Action::Relink { thumb: ci.thumbprint, old_fqcn: reader_fqcn(r, "a"), new_fqcn: reader_fqcn(r, "b") },
+        Action::DeleteDir { dir: r.join("a.000") },
+    ];
+    let mut fake = Fake::new(r);
+    let err = execute_with(&w, &a, "delete", &mut |_| {}, &mut fake).unwrap_err();
+    assert!(err.contains("2 ошиб"), "{err}");
+    assert!(r.join("a.000").is_dir());
+    assert!(fake.mutations().is_empty(), "{:?}", fake.calls);
+}
+
+#[test]
+fn execute_relink_without_links_is_error() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: EXPIRED, ..Spec::default() });
+    let w = two_on_disk(r, &der);
+    let a = vec![
+        Action::Relink { thumb: parse_der(&der).unwrap().thumbprint, old_fqcn: reader_fqcn(r, "a"), new_fqcn: reader_fqcn(r, "b") },
+        Action::DeleteDir { dir: r.join("a.000") },
+    ];
+    assert!(execute_with(&w, &a, "delete", &mut |_| {}, &mut Fake::new(r)).is_err());
+    assert!(r.join("a.000").is_dir());
+}
+
+#[test]
+fn execute_rename_skips_shared_friendly_name() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let (d1, d2) = (make_cert(Spec::default()), make_cert(Spec { not_after: VALID, ..Spec::default() }));
+    mk(r, "one.000", "same", &d1);
+    mk(r, "two.000", "same", &d2);
+    // ссылка по дружественному имени: чья она — не понять
+    let w = world(r, scan(r).unwrap(), vec![(S1, vec![stored(parse_der(&d2).unwrap(), &reader_fqcn(r, "same"))])]);
+    let a = plan_rename(&w, &mut |_| {});
+    assert_eq!(a.len(), 2, "{a:?}");
+    let mut fake = Fake::new(r);
+    assert!(execute_with(&w, &a, "names", &mut |_| {}, &mut fake).is_err());
+    assert!(r.join("one.000").is_dir() && r.join("two.000").is_dir());
+    assert!(fake.mutations().is_empty(), "{:?}", fake.calls);
+}
+
+#[test]
+fn execute_rename_undoes_when_store_add_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let ci = parse_der(&der).unwrap();
+    let w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), &uniq("abcd.000"))]), (S2, vec![stored(ci, &uniq("abcd.000"))])]);
+    let a = plan_rename(&w, &mut |_| {});
+    let Action::Rename { new_folder, .. } = &a[0] else { panic!() };
+    let mut fake = Fake::new(r);
+    fake.fail_add_at = Some(2);
+    assert!(execute_with(&w, &a, "names", &mut |_| {}, &mut fake).is_err());
+    assert_eq!(fake.mutations(), vec![
+        &format!("add {S1} {}", uniq(new_folder)),
+        &format!("add {S2} {}", uniq(new_folder)),
+        &format!("add {S1} {}", uniq("abcd.000")), // возвращена старая привязка
+    ]);
+    assert_eq!(read_name_key(&fs::read(r.join("abcd.000").join("name.key")).unwrap()).as_deref(), Some("oldname"));
+    assert!(!r.join(new_folder).exists());
+}
+
+#[test]
+fn execute_rename_undoes_when_new_unique_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let w = disk_world(r, &der, vec![(S1, vec![stored(parse_der(&der).unwrap(), &uniq("abcd.000"))])]);
+    let a = plan_rename(&w, &mut |_| {});
+    let mut fake = Fake::new(r);
+    fake.only_old_unique = true;
+    let mut log = vec![];
+    assert!(execute_with(&w, &a, "names", &mut |s| log.push(s.to_string()), &mut fake).is_err());
+    assert_eq!(read_name_key(&fs::read(r.join("abcd.000").join("name.key")).unwrap()).as_deref(), Some("oldname"));
+    assert!(log.iter().any(|l| l.contains("переименование отменено")), "{log:?}");
+    assert!(fake.mutations().is_empty());
+}
+
+#[test]
+fn execute_install_skips_foreign_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let ci = parse_der(&der).unwrap();
+    let w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), r"\\.\Aktiv Rutoken lite 0\x")]), (S2, vec![])]);
+    let a = vec![Action::Install { profile_sid: None, thumb: ci.thumbprint, fqcn: reader_fqcn(r, "oldname") }];
+    let mut fake = Fake::new(r);
+    execute_with(&w, &a, "install", &mut |_| {}, &mut fake).unwrap();
+    assert_eq!(fake.mutations(), vec![&format!("add {S2} {}", uniq("abcd.000"))]);
+}
+
+#[test]
+fn install_keeps_existing_registry_link() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let mut w = world(r, vec![cont(r, "k.000", "k", Some(cert(VALID, 1)), true, false)],
+        vec![(S1, vec![stored(cert(VALID, 1), r"\\.\REGISTRY\r1")])]);
+    assert_eq!(plan_install(&w, None).len(), 1); // контейнера в реестре уже нет — ставим на K
+    w.reg = vec![rcf::cpreg::RegContainer { key_path: r"HKLM\SOFTWARE\Crypto Pro\Settings\Keys\r1".into(), name: "r1".into(), cert: None }];
+    assert_eq!(plan_install(&w, None), vec![]);
 }
