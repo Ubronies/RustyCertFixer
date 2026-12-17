@@ -68,17 +68,21 @@ fn is_org(c: &CertInfo) -> bool {
     c.org.as_deref().is_some_and(|o| norm(o) == norm(&c.cn))
 }
 
-/// (фамилия, имя-отчество) по SN/G, иначе по словам CN.
+/// (фамилия, имя-отчество): SN/G; без обоих у обычного сертификата — слова CN, у организации — пусто.
 fn fio(c: &CertInfo) -> (String, String) {
-    match (&c.surname, &c.given) {
-        (Some(s), Some(g)) => (s.clone(), g.clone()),
-        _ => {
-            let mut w = c.cn.split_whitespace();
-            let s = c.surname.clone().or_else(|| w.next().map(String::from)).unwrap_or_default();
-            let g = c.given.clone().unwrap_or_else(|| w.collect::<Vec<_>>().join(" "));
-            (s, g)
-        }
+    let (s, g) = (c.surname.clone(), c.given.clone());
+    if s.is_none() && g.is_none() && is_org(c) { return Default::default(); }
+    let mut w = c.cn.split_whitespace();
+    match (s, g) {
+        (Some(s), g) => (s, g.unwrap_or_default()), // только SN: инициалов нет
+        (None, Some(g)) => (w.next().map(String::from).unwrap_or_default(), g),
+        (None, None) => (w.next().map(String::from).unwrap_or_default(), w.collect::<Vec<_>>().join(" ")),
     }
+}
+
+/// Имена на K: и в КриптоПро не различают регистр.
+fn is_taken(taken: &HashSet<String>, n: &str) -> bool {
+    taken.iter().any(|t| t.eq_ignore_ascii_case(n))
 }
 
 fn fio_part(c: &CertInfo) -> String {
@@ -118,11 +122,11 @@ fn build_name(c: &CertInfo, limit: usize) -> String {
 
 pub fn container_name(c: &CertInfo, taken: &HashSet<String>) -> String {
     let n = build_name(c, NAME_MAX);
-    if !taken.contains(&n) { return n; }
+    if !is_taken(taken, &n) { return n; }
     for i in 2.. {
         let suffix = format!("_{i}");
         let cand = format!("{}{suffix}", build_name(c, NAME_MAX - suffix.len()));
-        if !taken.contains(&cand) { return cand; }
+        if !is_taken(taken, &cand) { return cand; }
     }
     unreachable!()
 }
@@ -131,7 +135,8 @@ fn put(v: &mut Vec<char>, i: usize, d: char) {
     if i < v.len() { v[i] = d } else { v.push(d) }
 }
 
-pub fn folder_name(c: &CertInfo, taken: &HashSet<String>) -> String {
+/// None, если заняты все варианты.
+pub fn folder_name(c: &CertInfo, taken: &HashSet<String>) -> Option<String> {
     let src = match c.org.as_deref() {
         Some(o) if is_org(c) => org_parts(o).1.into_iter().next().unwrap_or_default(),
         _ => translit(&fio(c).0),
@@ -143,24 +148,23 @@ pub fn folder_name(c: &CertInfo, taken: &HashSet<String>) -> String {
     let date = format!("{:02}{:02}{:02}", d.year() % 100, d.month() as u8, d.day());
     let make = |l: &[char]| format!("{}-{date}", l.iter().collect::<String>());
     let first = make(&letters);
-    if !taken.contains(&first) { return first; }
+    if !is_taken(taken, &first) { return Some(first); }
     let p5 = letters.len().min(4);
     for a in '2'..='9' {
         let mut l = letters.clone();
         put(&mut l, p5, a);
         let n = make(&l);
-        if !taken.contains(&n) { return n; }
+        if !is_taken(taken, &n) { return Some(n); }
     }
     // все девять заняты: меняем ещё и 4-ю букву (до 64 вариантов)
-    let mut last = first;
     for a in '2'..='9' {
         for b in '2'..='9' {
             let mut l = letters.clone();
             put(&mut l, p5.saturating_sub(1), a);
             put(&mut l, p5, b);
-            last = make(&l);
-            if !taken.contains(&last) { return last; }
+            let n = make(&l);
+            if !is_taken(taken, &n) { return Some(n); }
         }
     }
-    last // 72 занятых имени на одну фамилию и дату: возвращаем последнее, решает вызывающий
+    None
 }

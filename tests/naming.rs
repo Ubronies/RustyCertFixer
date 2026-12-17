@@ -64,8 +64,8 @@ fn collision_container() {
 #[test]
 fn folder_basic() {
     let c = cert("Примеров Игорь Петрович", Some("Примеров"), Some("Игорь Петрович"), None, datetime!(2026-08-08 0:00 UTC));
-    assert_eq!(folder_name(&c, &none()), "Prime-260808");
-    assert_eq!(folder_name(&org_cert(), &none()), "Logis-280316");
+    assert_eq!(folder_name(&c, &none()).unwrap(), "Prime-260808");
+    assert_eq!(folder_name(&org_cert(), &none()).unwrap(), "Logis-280316");
 }
 
 #[test]
@@ -73,18 +73,18 @@ fn folder_collision() {
     let c = cert("Примеров Игорь Петрович", Some("Примеров"), Some("Игорь Петрович"), None, datetime!(2026-08-08 0:00 UTC));
     let mut t = none();
     t.insert("Prime-260808".into());
-    assert_eq!(folder_name(&c, &t), "Prim2-260808");
+    assert_eq!(folder_name(&c, &t).unwrap(), "Prim2-260808");
     for d in 2..=9 { t.insert(format!("Prim{d}-260808")); }
-    assert_eq!(folder_name(&c, &t), "Pri22-260808"); // все девять заняты: меняем ещё и 4-ю букву
+    assert_eq!(folder_name(&c, &t).unwrap(), "Pri22-260808"); // все девять заняты: меняем ещё и 4-ю букву
 }
 
 #[test]
 fn folder_short_surname() {
     let c = cert("Ли Ян", Some("Ли"), Some("Ян"), None, datetime!(2026-08-08 0:00 UTC));
     let mut t = none();
-    assert_eq!(folder_name(&c, &t), "Li-260808");
+    assert_eq!(folder_name(&c, &t).unwrap(), "Li-260808");
     t.insert("Li-260808".into());
-    assert_eq!(folder_name(&c, &t), "Li2-260808");
+    assert_eq!(folder_name(&c, &t).unwrap(), "Li2-260808");
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn folder_rules() {
         let (s, g1, g2) = (w(3 + 8), w(5), w(7));
         let g = format!("{g1} {g2}");
         let c = cert(&format!("{s} {g}"), Some(&s), Some(&g), None, datetime!(2027-11-30 0:00 UTC));
-        let f = folder_name(&c, &none());
+        let f = folder_name(&c, &none()).unwrap();
         assert!(f.len() <= 12 && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'), "{f}");
     }
 }
@@ -119,4 +119,39 @@ fn name_limit() {
     t.insert(n.clone());
     let n2 = container_name(&c, &t);
     assert!(n2.len() <= NAME_MAX && n2.ends_with("_2"), "{n2}");
+}
+
+#[test]
+fn folder_exhausted() {
+    let c = cert("Примеров Игорь Петрович", Some("Примеров"), Some("Игорь Петрович"), None, datetime!(2026-08-08 0:00 UTC));
+    let mut t = none();
+    t.insert("Prime-260808".into());
+    for a in '2'..='9' {
+        t.insert(format!("Prim{a}-260808"));
+        for b in '2'..='9' { t.insert(format!("Pri{a}{b}-260808")); }
+    }
+    assert_eq!(folder_name(&c, &t), None);
+}
+
+#[test]
+fn org_without_person() {
+    let c = cert(ORG, None, None, Some(ORG), datetime!(2028-03-16 0:00 UTC));
+    assert_eq!(container_name(&c, &none()), "OOO_Logisticheskaya_Kompaniya_Romashka_do_16.03.2028");
+}
+
+#[test]
+fn surname_only() {
+    let c = cert("Примеров Игорь Петрович", Some("Примеров"), None, None, datetime!(2026-08-08 0:00 UTC));
+    assert_eq!(container_name(&c, &none()), "Primerov_do_08.08.2026");
+}
+
+#[test]
+fn taken_is_case_insensitive() {
+    let c = cert("Примеров Игорь Петрович", Some("Примеров"), Some("Игорь Петрович"), None, datetime!(2026-08-08 0:00 UTC));
+    let mut t = none();
+    t.insert("PRIME-260808".into());
+    assert_eq!(folder_name(&c, &t).unwrap(), "Prim2-260808");
+    let mut t = none();
+    t.insert("PRIMEROV_IP_DO_08.08.2026".into());
+    assert_eq!(container_name(&c, &t), "Primerov_IP_do_08.08.2026_2");
 }
