@@ -155,3 +155,12 @@ fn taken_is_case_insensitive() {
     t.insert("PRIMEROV_IP_DO_08.08.2026".into());
     assert_eq!(container_name(&c, &t), "Primerov_IP_do_08.08.2026_2");
 }
+
+#[test]
+fn dates_in_moscow_time() {
+    // 22:30 UTC — уже 22-е по Москве и Минску (UTC+3)
+    let c = cert("Примеров Игорь Петрович", Some("Примеров"), Some("Игорь Петрович"), None, datetime!(2027-01-21 22:30 UTC));
+    assert_eq!(container_name(&c, &none()), "Primerov_IP_do_22.01.2027");
+    assert_eq!(folder_name(&c, &none()).unwrap(), "Prime-270122");
+    assert_eq!(rcf::view::date(datetime!(2027-01-21 22:30 UTC)), "22.01.2027");
+}

@@ -71,7 +71,7 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
             kpp: k.org.map(|_| "770001001".into()),
             snils: Some(format!("000000{:05}", k.thumb as u32 * 7)),
             serial_hex: format!("7C00{:02X}1E5A9B00000A{:02X}", k.thumb, k.thumb),
-            issuer_cn: "УЦ «Пример-Тензор»".into(),
+            issuer_cn: "УЦ «Пример»".into(),
             not_before: day(k.from),
             not_after: day(k.to),
             key_not_after: k.key_to.map(day),

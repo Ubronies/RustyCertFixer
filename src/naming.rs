@@ -96,8 +96,11 @@ fn fio_part(c: &CertInfo) -> String {
     }
 }
 
+/// Москва и Минск — UTC+3 круглый год: даты в именах и на экране по нему, сравнения сроков — в UTC.
+pub fn msk(t: time::OffsetDateTime) -> time::OffsetDateTime { t.to_offset(time::macros::offset!(+3)) }
+
 fn date_dmy(c: &CertInfo) -> String {
-    let d = c.expires();
+    let d = msk(c.expires());
     format!("{:02}.{:02}.{}", d.day(), d.month() as u8, d.year())
 }
 
@@ -144,7 +147,7 @@ pub fn folder_name(c: &CertInfo, taken: &HashSet<String>) -> Option<String> {
     let mut letters: Vec<char> = src.chars().filter(char::is_ascii_alphabetic).take(5).map(|c| c.to_ascii_lowercase()).collect();
     if letters.is_empty() { letters.push('x'); }
     letters[0] = letters[0].to_ascii_uppercase();
-    let d = c.expires();
+    let d = msk(c.expires());
     let date = format!("{:02}{:02}{:02}", d.year() % 100, d.month() as u8, d.day());
     let make = |l: &[char]| format!("{}-{date}", l.iter().collect::<String>());
     let first = make(&letters);
