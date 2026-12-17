@@ -110,18 +110,9 @@ pub fn dirs_between(root: &Path, dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn program_files() -> Result<PathBuf, String> {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
-    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
-    let s = unsafe {
-        let ok = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) == 0;
-        let s = if ok { crate::winsys::from_wide(p) } else { String::new() };
-        CoTaskMemFree(p as *const _);
-        s
-    };
-    if s.is_empty() { return Err("Program Files не определена".into()); }
+/// Program Files (FOLDERID_ProgramFiles) после canonicalize — с префиксом `\\?\`.
+pub fn program_files() -> Result<PathBuf, String> {
+    let s = crate::winsys::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles).ok_or("Program Files не определена")?;
     std::fs::canonicalize(s).map_err(|e| format!("Program Files: {e}"))
 }
 
@@ -129,7 +120,12 @@ const MOVE_HINT: &str = "Перенесите RCF в C:\\Program Files\\RCF (п�
 
 /// Настоящий путь exe (после canonicalize), если он в Program Files и папка с файлом доступны на запись только администраторам.
 pub fn trusted_exe() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("путь к программе не определён: {e}"))?;
+    trusted_path(&std::env::current_exe().map_err(|e| format!("путь к программе не определён: {e}"))?)
+}
+
+/// То же для любого exe (после установки проверяем копию в Program Files).
+pub fn trusted_path(exe: &Path) -> Result<PathBuf, String> {
+    let exe = std::fs::canonicalize(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
     let check = || -> Result<(), String> {
         let root = program_files()?;
         if !under_root(&exe, &root) { return Err(format!("{} вне {}", exe.display(), root.display())); }
@@ -282,6 +278,7 @@ pub fn check_and_apply() -> Result<Option<String>, String> {
     let sig = https_get(&sig_url, 1024, deadline)?;
     verify_sig(&bytes, &sig, &r.version)?;
     swap_in(&exe, &bytes)?;
+    crate::install::set_registered_version(&exe, &r.version);
     Ok(Some(r.version))
 }
 

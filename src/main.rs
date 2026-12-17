@@ -31,6 +31,10 @@ fn main() {
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
         std::process::exit(1);
     }
+    if trigger.is_none() && std::env::args().any(|a| a == rcf::install::UNINSTALL_ARG) {
+        rcf::install::uninstall();
+        return;
+    }
     if let Ok(me) = std::env::current_exe() { rcf::update::cleanup(&me); }
     match trigger.as_deref() {
         Some("--auto") => std::process::exit(run_auto()),
@@ -41,5 +45,7 @@ fn main() {
         }
         None => {}
     }
+    // копия не из Program Files\RCF: ставит себя туда и запускает установленную
+    if rcf::install::take_over() { return; }
     app::run(None);
 }

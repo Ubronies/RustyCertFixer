@@ -19,3 +19,4 @@ pub mod update;
 pub mod world;
 pub mod auto;
 pub mod view;
+pub mod install;

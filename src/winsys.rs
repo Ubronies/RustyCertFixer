@@ -33,6 +33,21 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&b[..n]))
 }
 
+/// Известная папка (SHGetKnownFolderPath), без доверия переменным окружения.
+pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
+    let s = unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0;
+        let s = if ok { from_wide(p) } else { String::new() };
+        CoTaskMemFree(p as *const _);
+        s
+    };
+    (!s.is_empty()).then(|| PathBuf::from(s))
+}
+
 /// Строка из NUL-завершённого UTF-16.
 ///
 /// # Safety
