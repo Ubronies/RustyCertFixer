@@ -1,0 +1,140 @@
+// Палитра и мелкие элементы по макету docs/design/mockup.html.
+
+export global Theme {
+    out property <color> paper: #FFFFFF;
+    out property <color> chrome: #EEF1F6;
+    out property <color> line: #DDE2EA;
+    out property <color> line-soft: #EDF0F4;
+    out property <color> ink: #14213D;
+    out property <color> ink-2: #4A5672;
+    out property <color> ink-3: #7C869C;
+    out property <color> seal: #2F55C8;
+    out property <color> seal-bg: #E9EEFB;
+    out property <color> ok: #23744A;
+    out property <color> ok-bg: #E4F2EA;
+    out property <color> soon: #A8650F;
+    out property <color> dead: #B3261E;
+    out property <color> dead-line: #EBC3BF;
+    out property <color> gray: #8A93A6;
+    out property <color> row-sel: #F3F6FD;
+    out property <color> row-hover: #F7F9FC;
+    out property <string> mono: "Consolas";
+    out property <string> display: "Segoe UI Semibold";
+}
+
+// Кнопка: обычная, главная (печать) или опасная. Кольцо фокуса — только с клавиатуры (клик фокус не берёт).
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> main;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    height: 32px;
+    min-width: label.preferred-width + 28px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: !root.enabled ? Theme.line : root.main ? Theme.seal : root.danger ? Theme.dead-line : Theme.line;
+    background: !root.enabled ? (root.main ? Theme.seal.with-alpha(0.45) : Theme.paper)
+        : root.main ? (touch.pressed ? Theme.seal.darker(0.15) : touch.has-hover ? Theme.seal.darker(0.07) : Theme.seal)
+        : touch.pressed ? Theme.line : touch.has-hover ? Theme.chrome : Theme.paper;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    label := Text {
+        text: root.text;
+        color: !root.enabled ? (root.main ? #FFFFFF : Theme.ink-3) : root.main ? #FFFFFF : root.danger ? Theme.dead : Theme.ink;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" { root.clicked(); return accept; }
+            reject
+        }
+    }
+    if focus.has-focus: Rectangle {
+        x: -3px; y: -3px;
+        width: parent.width + 6px; height: parent.height + 6px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: Theme.seal;
+    }
+}
+
+// Флажок 14×14 как в макете.
+export component Check inherits Rectangle {
+    in property <bool> checked;
+    in property <string> label;
+    callback toggled;
+    width: 14px; height: 14px;
+    border-radius: 3px;
+    border-width: 1.5px;
+    border-color: root.checked ? Theme.seal : Theme.ink-3;
+    background: root.checked ? Theme.seal : Theme.paper;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-label: root.label;
+    accessible-action-default => { root.toggled(); }
+    if root.checked: Path {
+        width: 10px; height: 10px;
+        viewbox-width: 10; viewbox-height: 10;
+        commands: "M2 5.2 L4.2 7.4 L8.2 2.8";
+        stroke: #FFFFFF;
+        stroke-width: 1.6px;
+    }
+    TouchArea {
+        x: -8px; y: -8px; width: parent.width + 16px; height: parent.height + 16px;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// Флажок с подписью (настройки), фокусируемый.
+export component CheckRow inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <string> hint;
+    height: lay.preferred-height;
+    lay := HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            padding-top: 3px;
+            alignment: start;
+            Check { checked: root.checked; label: root.text; toggled => { root.checked = !root.checked; } }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.text; color: Theme.ink; wrap: word-wrap; }
+            if root.hint != "": Text { text: root.hint; color: Theme.ink-3; font-size: 12px; wrap: word-wrap; }
+        }
+    }
+    TouchArea { clicked => { root.checked = !root.checked; } }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " { root.checked = !root.checked; return accept; }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        x: -4px; y: -3px; width: parent.width + 8px; height: parent.height + 6px;
+        border-radius: 6px; border-width: 2px; border-color: Theme.seal;
+    }
+}
+
+export component Dot inherits Rectangle {
+    width: 8px; height: 8px; border-radius: 4px;
+}

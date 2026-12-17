@@ -1,0 +1,258 @@
+mod common;
+use common::{Spec, make_cert};
+use rcf::cert::{CertInfo, KeyAlg, parse_der};
+use rcf::container::{Container, reader_fqcn};
+use rcf::ops::{Action, LOCAL_MACHINE, World, plan_delete_expired, plan_rename};
+use rcf::revoke::Revocation;
+use rcf::status::Status;
+use rcf::store::{ProvInfo, StoredCert};
+use rcf::view::*;
+use std::path::Path;
+use time::{OffsetDateTime, macros::datetime};
+
+const NOW: OffsetDateTime = datetime!(2026-12-17 12:00 UTC);
+
+/// Выдуманный ГОСТ-сертификат: not_before 28.04.2023, срок и отпечаток заданы.
+fn cert(until: OffsetDateTime, key_end: Option<&'static str>, t: u8) -> CertInfo {
+    let mut c = parse_der(&make_cert(Spec { not_after: until, key_period_end: key_end, ..Spec::default() })).unwrap();
+    c.thumbprint = [t; 20];
+    c.gost = true;
+    c.key_alg = KeyAlg::Gost2012_256;
+    c
+}
+
+fn cont(root: &Path, folder: &str, cert: Option<CertInfo>, complete: bool, from_cer: bool) -> Container {
+    Container { dir: root.join(folder), folder: folder.into(), name: format!("{folder}-name"), complete, cert, cert_from_cer: from_cer }
+}
+
+fn stored(c: &CertInfo) -> StoredCert { stored_at(c, "x") }
+
+fn stored_at(c: &CertInfo, container: &str) -> StoredCert {
+    StoredCert { cert: c.clone(), prov: Some(ProvInfo { container: container.into(), prov_name: "P".into(), prov_type: 80, key_spec: 1 }) }
+}
+
+fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredCert>)>) -> World {
+    World {
+        root: root.into(),
+        containers,
+        stores: stores.into_iter().map(|(l, v)| (l.to_string(), v)).collect(),
+        reg: vec![],
+        now: NOW,
+        gost_only: false,
+        k_volume: None,
+        profiles: vec![],
+        incomplete: vec![],
+    }
+}
+
+#[test]
+fn status_labels_and_colours() {
+    assert_eq!((status_label(Status::Valid), status_color(Status::Valid)), ("Действует", 0x23744A));
+    assert_eq!((status_label(Status::Soon), status_color(Status::Soon)), ("Скоро истекает", 0xA8650F));
+    assert_eq!((status_label(Status::Expired), status_color(Status::Expired)), ("Истёк", 0xB3261E));
+    assert_eq!((status_label(Status::Revoked), status_color(Status::Revoked)), ("Отозван", 0xB3261E));
+    assert_eq!((status_label(Status::Incomplete), status_color(Status::Incomplete)), ("Неполный", 0x8A93A6));
+    assert_eq!((status_label(Status::Broken), status_color(Status::Broken)), ("Нет сертификата", 0x8A93A6));
+    assert_eq!((date_color(Status::Valid), date_color(Status::Soon)), (0x14213D, 0xA8650F));
+}
+
+#[test]
+fn notes_under_key_date() {
+    let soon = datetime!(2026-12-27 12:00 UTC);
+    assert_eq!(row_note(Status::Soon, soon, NOW), "через 10 дн.");
+    assert_eq!(row_note(Status::Expired, datetime!(2025-01-01 0:00 UTC), NOW), "истёк");
+    assert_eq!(row_note(Status::Valid, datetime!(2028-01-01 0:00 UTC), NOW), "");
+    assert_eq!(row_note(Status::Incomplete, soon, NOW), "неполный");
+    assert_eq!(row_note(Status::Revoked, soon, NOW), "отозван");
+    assert_eq!(date(datetime!(2024-06-19 0:00 UTC)), "19.06.2024");
+}
+
+#[test]
+fn status_uses_revocation_cache() {
+    let t = tempfile::tempdir().unwrap();
+    let c = cont(t.path(), "a", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 1)), true, false);
+    let mut cache = RevCache::new();
+    assert_eq!(key_status(&c, NOW, 30, &cache), Status::Valid);
+    cache.insert([1; 20], Revocation::Revoked);
+    assert_eq!(key_status(&c, NOW, 30, &cache), Status::Revoked);
+    cache.insert([1; 20], Revocation::Unknown("нет цепочки".into()));
+    assert_eq!(key_status(&c, NOW, 30, &cache), Status::Valid);
+    assert_eq!(key_status(&c, NOW, 400, &RevCache::new()), Status::Soon);
+}
+
+#[test]
+fn axis_shared_by_rows_and_bar_fractions() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let cs = vec![
+        cont(r, "a", Some(cert(datetime!(2027-06-01 0:00 UTC), None, 1)), true, false),
+        cont(r, "b", Some(cert(datetime!(2038-04-28 0:00 UTC), Some("20240619000000Z"), 2)), true, false),
+        cont(r, "c", None, true, false),
+    ];
+    let ax = Axis::for_containers(&cs, NOW);
+    // от начала года самого раннего ключа до конца года самого позднего срока (сертификат до 2038 ось не растягивает)
+    assert_eq!(ax.start, datetime!(2023-01-01 0:00 UTC));
+    assert_eq!(ax.end, datetime!(2028-01-01 0:00 UTC));
+    let (a0, a1) = bar(&ax, cs[0].cert.as_ref().unwrap());
+    assert!((a0 - ax.frac(datetime!(2023-04-28 0:00 UTC))).abs() < 1e-6);
+    assert!(a0 > 0.0 && a0 < a1 && a1 < 1.0, "{a0} {a1}");
+    assert_eq!(ax.frac(datetime!(2020-01-01 0:00 UTC)), 0.0);
+    assert_eq!(ax.frac(datetime!(2040-01-01 0:00 UTC)), 1.0);
+    assert!((ax.frac(datetime!(2025-07-02 12:00 UTC)) - 0.5).abs() < 0.01);
+    let years: Vec<i32> = ax.years().iter().map(|y| y.year).collect();
+    assert_eq!(years, [2023, 2024, 2025, 2026, 2027]);
+}
+
+#[test]
+fn axis_without_certs_spans_today() {
+    let ax = Axis::for_containers(&[], NOW);
+    let f = ax.frac(NOW);
+    assert!(f > 0.0 && f < 1.0);
+}
+
+#[test]
+fn hatched_tail_only_when_key_shorter() {
+    let ax = Axis { start: datetime!(2023-01-01 0:00 UTC), end: datetime!(2029-01-01 0:00 UTC) };
+    let short = cert(datetime!(2027-01-01 0:00 UTC), Some("20240619000000Z"), 1);
+    let (_, end) = bar(&ax, &short);
+    assert!((end - ax.frac(datetime!(2024-06-19 0:00 UTC))).abs() < 1e-6);
+    assert!((ghost_end(&ax, &short).unwrap() - ax.frac(datetime!(2027-01-01 0:00 UTC))).abs() < 1e-6);
+    assert_eq!(ghost_end(&ax, &cert(datetime!(2027-01-01 0:00 UTC), None, 2)), None);
+    assert_eq!(ghost_end(&ax, &cert(datetime!(2027-01-01 0:00 UTC), Some("20280101000000Z"), 3)), None);
+}
+
+#[test]
+fn users_counts_profile_stores_only() {
+    let t = tempfile::tempdir().unwrap();
+    let c1 = cert(datetime!(2028-01-01 0:00 UTC), None, 1);
+    let c2 = cert(datetime!(2028-01-01 0:00 UTC), None, 2);
+    let w = world(t.path(), vec![], vec![
+        ("S-1", vec![stored(&c1), stored(&c2)]),
+        ("S-2", vec![stored(&c2)]),
+        ("S-3", vec![]),
+        (LOCAL_MACHINE, vec![stored(&c1)]),
+    ]);
+    assert_eq!(installed(&w, &[1; 20]), (1, 3));
+    assert_eq!(installed(&w, &[2; 20]), (2, 3));
+    assert_eq!(installed(&w, &[9; 20]), (0, 3));
+    assert_eq!(users_text(2, 3), "2 / 3");
+}
+
+#[test]
+fn filter_counts_and_membership() {
+    let s = [Status::Valid, Status::Valid, Status::Soon, Status::Expired, Status::Revoked, Status::Incomplete, Status::Broken];
+    assert_eq!(filter_counts(&s), [7, 2, 1, 1, 1, 2]);
+    assert!(Filter::Incomplete.has(Status::Broken));
+    assert!(!Filter::Valid.has(Status::Soon));
+    assert!(Filter::All.has(Status::Expired));
+    assert_eq!(Filter::from_index(3), Filter::Expired);
+}
+
+#[test]
+fn search_name_org_inn_any_case() {
+    let t = tempfile::tempdir().unwrap();
+    let c = cont(t.path(), "a", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 1)), true, false);
+    for q in ["", "  ", "примеров", "ИГОРЬ петрович", "ромашка", "7700000000", "770000000000", "0000"] {
+        assert!(matches_query(&c, q), "{q}");
+    }
+    assert!(!matches_query(&c, "сидорова"));
+    assert!(!matches_query(&cont(t.path(), "b", None, true, false), "ромашка"));
+}
+
+#[test]
+fn key_type_and_source_texts() {
+    assert_eq!(key_type(KeyAlg::Gost2012_256), "ГОСТ 2012-256");
+    assert_eq!(key_type(KeyAlg::Gost2012_512), "ГОСТ 2012-512");
+    assert_eq!(key_type(KeyAlg::Gost2001), "ГОСТ 2001");
+    assert_eq!(key_type(KeyAlg::Other), "не ГОСТ");
+    let t = tempfile::tempdir().unwrap();
+    let c = cert(datetime!(2028-01-01 0:00 UTC), None, 1);
+    assert_eq!(cert_source(&cont(t.path(), "a", Some(c.clone()), true, false)), "из контейнера");
+    assert_eq!(cert_source(&cont(t.path(), "a", Some(c), true, true)), "из файла .cer");
+    assert_eq!(cert_source(&cont(t.path(), "a", None, true, false)), "не прочитан");
+}
+
+#[test]
+fn rename_preview_from_plan() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "6f2e91a0", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 1)), true, false),
+        cont(r, "old", Some(cert(datetime!(2025-01-01 0:00 UTC), None, 2)), true, false),
+    ], vec![]);
+    let plan = plan_rename(&w, &mut |_| {});
+    let p = rename_preview(&plan, &w.containers[0]).expect("переименование в плане");
+    assert_eq!((p.old_folder.as_str(), p.old_name.as_str()), ("6f2e91a0", "6f2e91a0-name"));
+    let Action::Rename { new_folder, new_name, .. } = &plan[0] else { panic!() };
+    assert_eq!((&p.new_folder, &p.new_name), (new_folder, new_name));
+    assert_eq!(rename_preview(&plan, &w.containers[1]), None);
+}
+
+#[test]
+fn plan_filtered_to_selection() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let (e1, e2) = (cert(datetime!(2025-01-01 0:00 UTC), None, 1), cert(datetime!(2025-01-01 0:00 UTC), None, 2));
+    let w = world(r, vec![
+        cont(r, "e1", Some(e1.clone()), true, false),
+        cont(r, "e2", Some(e2.clone()), true, false),
+        cont(r, "ok", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 3)), true, false),
+    ], vec![]);
+    let link = |c: &CertInfo, n: &str| stored_at(c, &reader_fqcn(r, n));
+    let w = World { stores: vec![("S-1".into(), vec![link(&e1, "e1-name"), link(&e2, "e2-name")])], ..w };
+    let plan = plan_delete_expired(&w);
+    assert_eq!(plan.len(), 4, "{plan:?}");
+    let only1 = for_selection(&w, plan.clone(), &[0]);
+    assert_eq!(only1, vec![
+        Action::DeleteStoreCert { loc: "S-1".into(), thumb: [1; 20] },
+        Action::DeleteDir { dir: r.join("e1") },
+    ]);
+    assert_eq!(for_selection(&w, plan.clone(), &[0, 1, 2]), plan, "все строки — план целиком");
+    assert!(for_selection(&w, plan, &[2]).is_empty());
+}
+
+#[test]
+fn rows_and_details_from_world() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let short = cert(datetime!(2038-04-28 0:00 UTC), Some("20240619000000Z"), 1);
+    let ok = cert(datetime!(2027-06-01 0:00 UTC), None, 2);
+    let w = world(r, vec![
+        cont(r, "a", Some(short.clone()), true, false),
+        cont(r, "b", Some(ok.clone()), true, true),
+        cont(r, "c", None, false, false),
+    ], vec![("S-1", vec![stored(&ok)]), ("S-2", vec![])]);
+    let ax = Axis::for_containers(&w.containers, NOW);
+    let rows = rows(&w, 30, &RevCache::new(), &ax);
+    assert_eq!(rows.len(), 3);
+    assert_eq!((rows[0].status, rows[0].until.as_str(), rows[0].note.as_str()), (Status::Expired, "19.06.2024", "истёк"));
+    assert!(rows[0].ghost_end.is_some());
+    assert_eq!((rows[1].title.as_str(), rows[1].subtitle.as_str(), rows[1].users.as_str()), ("Примеров Игорь Петрович", "ООО \"Ромашка\"", "1 / 2"));
+    assert_eq!((rows[2].title.as_str(), rows[2].status), ("c", Status::Broken));
+
+    let mut cache = RevCache::new();
+    cache.insert([2; 20], Revocation::Good);
+    let plan = plan_rename(&w, &mut |_| {});
+    let d = details(&w, 1, 30, &cache, &plan);
+    assert_eq!(d.stamp, "Действует до 01.06.2027");
+    assert_eq!((d.key_type.as_str(), d.source.as_str(), d.revocation.as_str()), ("ГОСТ 2012-256", "из файла .cer", "не отозван"));
+    assert_eq!((d.inn.as_str(), d.inn_le.as_str(), d.snils.as_str(), d.kpp.as_str()), ("770000000000", "7700000000", "00000000000", "—"));
+    assert_eq!((d.inst_n, d.inst_m), (1, 2));
+    assert_eq!(d.thumb, "02".repeat(20));
+    let d0 = details(&w, 0, 30, &cache, &plan);
+    assert_eq!((d0.stamp.as_str(), d0.key_until.as_str(), d0.key_short), ("Истёк 19.06.2024", "19.06.2024 — раньше сертификата", true));
+    assert_eq!(d0.cert_until, "28.04.2038");
+    assert_eq!(d0.revocation, "не проверен");
+}
+
+#[test]
+fn small_texts() {
+    assert_eq!(count_text(1), "1 контейнер");
+    assert_eq!(count_text(3), "3 контейнера");
+    assert_eq!(count_text(12), "12 контейнеров");
+    assert_eq!(count_text(50), "50 контейнеров");
+    assert_eq!(count_text(22), "22 контейнера");
+    assert_eq!(thumb_hex(&[0xAB; 20]), "AB".repeat(20));
+    assert_eq!(backup_hint(Path::new(r"K:\"), "rename"), r"K:\_RCF\backup\<дата>_<время>_rename.zip");
+    assert_eq!(revocation_text(Some(&Revocation::Unknown("нет корня".into()))), "не проверен: нет корня");
+}

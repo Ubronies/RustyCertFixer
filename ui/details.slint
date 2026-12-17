@@ -1,0 +1,196 @@
+// Карточка выбранного ключа справа.
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Btn } from "theme.slint";
+
+export struct Details {
+    // есть выбранная строка
+    shown: bool,
+    stamp: string,
+    color: color,
+    name: string,
+    org: string,
+    inn: string,
+    inn-le: string,
+    kpp: string,
+    snils: string,
+    serial: string,
+    key-type: string,
+    source: string,
+    issuer: string,
+    cert-until: string,
+    key-until: string,
+    key-short: bool,
+    revocation: string,
+    has-rename: bool,
+    old-folder: string,
+    new-folder: string,
+    old-name: string,
+    new-name: string,
+    inst-n: int,
+    inst-m: int,
+    has-cert: bool,
+    can-delete: bool,
+}
+
+component Field inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <color> color: Theme.ink;
+    in property <bool> strong;
+    in property <bool> mono;
+    spacing: 10px;
+    Text { width: 118px; text: root.label; color: Theme.ink-3; }
+    Text {
+        text: root.value;
+        color: root.color;
+        font-weight: root.strong ? 600 : 400;
+        font-family: root.mono ? Theme.mono : "";
+        font-size: root.mono ? 12px : 13px;
+        wrap: word-wrap;
+        horizontal-stretch: 1;
+    }
+}
+
+component Section inherits VerticalLayout {
+    in property <string> text;
+    padding-top: 14px;
+    spacing: 8px;
+    Rectangle { height: 1px; background: Theme.line; }
+    Text { text: root.text; font-weight: 600; color: Theme.ink; }
+}
+
+// Старое имя зачёркнуто → новое.
+component RenamePair inherits VerticalLayout {
+    in property <string> old;
+    in property <string> new;
+    spacing: 2px;
+    Rectangle {
+        height: old-t.preferred-height;
+        old-t := Text {
+            x: 0; width: parent.width;
+            text: root.old;
+            font-family: Theme.mono; font-size: 12px;
+            color: Theme.ink-3;
+            overflow: elide;
+        }
+        Rectangle { x: 0; y: parent.height / 2; height: 1px; width: min(parent.width, old-t.preferred-width); background: Theme.dead; }
+    }
+    Text { text: "↓"; color: Theme.ink-3; }
+    HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            background: Theme.ok-bg;
+            border-radius: 3px;
+            HorizontalLayout {
+                padding-left: 4px; padding-right: 4px; padding-top: 1px; padding-bottom: 1px;
+                Text { text: root.new; font-family: Theme.mono; font-size: 12px; color: Theme.ink; wrap: word-wrap; }
+            }
+        }
+    }
+}
+
+export component DetailsPane inherits Rectangle {
+    in property <Details> d;
+    in property <bool> busy;
+    in property <bool> demo;
+    callback copy-inn;
+    callback copy-thumb;
+    callback test-key;
+    callback delete-one;
+    callback show-on-k;
+
+    background: Theme.paper;
+
+    if !root.d.shown: Text {
+        x: 20px; y: 18px; width: parent.width - 40px;
+        text: "Выберите ключ в списке, чтобы увидеть подробности";
+        color: Theme.ink-3;
+        wrap: word-wrap;
+    }
+
+    if root.d.shown: ScrollView {
+        VerticalLayout {
+            padding-left: 20px; padding-right: 20px; padding-top: 18px; padding-bottom: 18px;
+            alignment: start;
+            HorizontalLayout {
+                alignment: start;
+                padding-left: 2px; padding-top: 2px;
+                Rectangle {
+                    transform-rotation: -2deg;
+                    border-radius: 4px;
+                    border-width: 1.5px;
+                    border-color: root.d.color;
+                    HorizontalLayout {
+                        padding-left: 10px; padding-right: 10px; padding-top: 3px; padding-bottom: 3px;
+                        Text { text: root.d.stamp; color: root.d.color; font-weight: 600; font-size: 12px; }
+                    }
+                }
+            }
+            Rectangle { height: 12px; }
+            Text { text: root.d.name; font-family: Theme.display; font-size: 18px; color: Theme.ink; wrap: word-wrap; }
+            Rectangle { height: 2px; }
+            Text { text: root.d.org; color: Theme.ink-2; wrap: word-wrap; }
+            Rectangle { height: 14px; }
+            VerticalLayout {
+                spacing: 7px;
+                Field { label: "ИНН"; value: root.d.inn; }
+                Field { label: "ИНН ЮЛ"; value: root.d.inn-le; }
+                Field { label: "КПП"; value: root.d.kpp; }
+                Field { label: "СНИЛС"; value: root.d.snils; }
+                Field { label: "Выдал"; value: root.d.issuer; }
+                Field { label: "Серийный номер"; value: root.d.serial; mono: true; }
+                Field { label: "Тип ключа"; value: root.d.key-type; }
+                Field { label: "Сертификат"; value: root.d.source; }
+                Field { label: "Сертификат до"; value: root.d.cert-until; }
+                Field {
+                    label: "Ключ до";
+                    value: root.d.key-until;
+                    color: root.d.key-short ? Theme.dead : Theme.ink;
+                    strong: root.d.key-short;
+                }
+                Field { label: "Отзыв"; value: root.d.revocation; }
+            }
+            Rectangle { height: 12px; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Btn { text: "Копировать ИНН"; enabled: root.d.inn != "—"; clicked => { root.copy-inn(); } }
+                Btn { text: "Копировать отпечаток"; enabled: root.d.has-cert; clicked => { root.copy-thumb(); } }
+            }
+            Rectangle { height: 8px; }
+            HorizontalLayout {
+                alignment: start;
+                Btn { text: "Проверить ключ"; enabled: root.d.has-cert && !root.busy && !root.demo; clicked => { root.test-key(); } }
+            }
+
+            if root.d.has-rename: Section { text: "Имена после «Привести имена»"; }
+            if root.d.has-rename: VerticalLayout {
+                spacing: 10px;
+                RenamePair { old: root.d.old-folder; new: root.d.new-folder; }
+                RenamePair { old: root.d.old-name; new: root.d.new-name; }
+            }
+
+            Section { text: "Установлен в «Личное»"; }
+            if root.d.inst-m > 0: HorizontalLayout {
+                spacing: root.d.inst-m > 30 ? 1px : 3px;
+                height: 6px;
+                for i in root.d.inst-m: Rectangle {
+                    border-radius: 2px;
+                    background: i < root.d.inst-n ? Theme.ok : Theme.line;
+                }
+            }
+            Rectangle { height: 6px; }
+            Text {
+                text: root.d.inst-m == 0 ? "профили не прочитаны" : "у \{root.d.inst-n} из \{root.d.inst-m} пользователей";
+                color: Theme.ink-2;
+            }
+            Rectangle { height: 18px; }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Btn { text: "Удалить отовсюду…"; danger: true; enabled: root.d.can-delete && !root.busy; clicked => { root.delete-one(); } }
+                Btn { text: "Показать на K"; clicked => { root.show-on-k(); } }
+            }
+        }
+    }
+}

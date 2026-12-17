@@ -201,3 +201,31 @@ pub fn secure_dir(dir: &std::path::Path) -> Result<(), String> {
     };
     if rc == 0 { Ok(()) } else { Err(format!("права на {} не заданы (код {rc})", dir.display())) }
 }
+
+/// Текст в буфер обмена (CF_UNICODETEXT).
+pub fn set_clipboard(text: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let w = wide(text);
+    let err = |what: &str| format!("буфер обмена: {what}: {}", std::io::Error::last_os_error());
+    // SAFETY: буфер открыт нами и закрывается в конце; память копируется в выделенный блок нужного размера,
+    // после успешного SetClipboardData блоком владеет система, иначе освобождаем сами
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 { return Err(err("не открыт")); }
+        let r = (|| {
+            EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+            if h.is_null() { return Err(err("нет памяти")); }
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() { GlobalFree(h); return Err(err("блок не закреплён")); }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            GlobalUnlock(h);
+            if SetClipboardData(CF_UNICODETEXT, h).is_null() { GlobalFree(h); return Err(err("не записан")); }
+            Ok(())
+        })();
+        CloseClipboard();
+        r
+    }
+}

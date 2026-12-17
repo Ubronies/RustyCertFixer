@@ -1,13 +1,23 @@
 #![windows_subsystem = "windows"]
 
+mod app;
+#[cfg(debug_assertions)]
+mod demo;
+
 use rcf::auto::{AutoTrigger, run_auto};
 use rcf::winsys::{is_admin, wide};
-use slint::ComponentHandle;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 slint::include_modules!();
 
 fn main() {
+    // только отладочная сборка: выдуманные ключи для скриншотов, без прав администратора и без действий
+    #[cfg(debug_assertions)]
+    if std::env::args().any(|a| a == "--demo") {
+        let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+        app::run(Some(demo::world(now)));
+        return;
+    }
     let trigger = std::env::args().skip(1).find_map(|a| match a.as_str() {
         "--auto" => Some(AutoTrigger::Daily),
         "--auto-logon" => Some(AutoTrigger::Logon),
@@ -27,6 +37,5 @@ fn main() {
     if let Some(t) = trigger {
         std::process::exit(run_auto(t));
     }
-    let w = MainWindow::new().unwrap();
-    w.run().unwrap();
+    app::run(None);
 }

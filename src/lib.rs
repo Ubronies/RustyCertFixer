@@ -18,3 +18,4 @@ pub mod task;
 pub mod update;
 pub mod world;
 pub mod auto;
+pub mod view;

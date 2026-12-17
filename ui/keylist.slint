@@ -1,0 +1,202 @@
+// Таблица ключей с лентой сроков: полоса от начала до реального срока, штриховка до срока сертификата,
+// линия «сегодня» через все строки.
+import { ListView } from "std-widgets.slint";
+import { Theme, Check } from "theme.slint";
+
+export struct KeyRow {
+    folder: string,
+    title: string,
+    subtitle: string,
+    color: color,
+    date-color: color,
+    bar-start: float,
+    bar-end: float,
+    // 0 — без штриховки
+    ghost-end: float,
+    until: string,
+    note: string,
+    users: string,
+    checked: bool,
+}
+
+export struct YearMark {
+    tick: float,
+    mid: float,
+    label: string,
+}
+
+// Ширины колонок из макета.
+global Cols {
+    out property <length> pad-l: 12px;
+    out property <length> pad-r: 16px;
+    out property <length> check: 28px;
+    out property <length> who: 250px;
+    out property <length> track-margin: 14px;
+    out property <length> date: 92px;
+    out property <length> users: 64px;
+}
+
+component Track inherits Rectangle {
+    in property <KeyRow> item;
+    in property <[YearMark]> years;
+    in property <float> today;
+    for y in root.years: Rectangle {
+        x: y.tick * root.width;
+        width: 1px;
+        background: Theme.line-soft;
+    }
+    if root.item.ghost-end > root.item.bar-end: Rectangle {
+        x: root.item.bar-end * root.width;
+        y: 21px;
+        width: (root.item.ghost-end - root.item.bar-end) * root.width;
+        height: 8px;
+        border-top-right-radius: 4px;
+        border-bottom-right-radius: 4px;
+        clip: true;
+        Image {
+            x: 0; y: 0;
+            width: parent.width;
+            height: parent.height;
+            source: @image-url("assets/hatch.svg");
+            horizontal-tiling: repeat;
+            vertical-tiling: repeat;
+        }
+    }
+    Rectangle {
+        x: root.today * root.width - 1px;
+        width: 2px;
+        background: Theme.seal;
+    }
+    if root.item.bar-end > root.item.bar-start: Rectangle {
+        x: root.item.bar-start * root.width;
+        y: 21px;
+        width: max(4px, (root.item.bar-end - root.item.bar-start) * root.width);
+        height: 8px;
+        border-radius: 4px;
+        background: root.item.color;
+    }
+}
+
+export component KeyList inherits Rectangle {
+    in property <[KeyRow]> rows;
+    in property <[YearMark]> years;
+    in property <float> today;
+    in property <string> empty-text: "Ничего не найдено";
+    // индекс видимой строки или -1
+    in property <int> current: -1;
+    callback row-clicked(int);
+    callback row-toggled(int);
+
+    background: Theme.paper;
+
+    VerticalLayout {
+        // шапка
+        Rectangle {
+            height: 34px;
+            HorizontalLayout {
+                x: 0; y: 0; width: parent.width; height: parent.height;
+                padding-left: Cols.pad-l;
+                padding-right: Cols.pad-r + list.scrollbar-room;
+                Rectangle { width: Cols.check; }
+                Text { width: Cols.who; text: "Владелец"; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; }
+                HorizontalLayout {
+                    padding-left: Cols.track-margin;
+                    padding-right: Cols.track-margin;
+                    head-track := Rectangle {
+                        for y in root.years: Text {
+                            x: y.mid * head-track.width - self.width / 2;
+                            y: 9px;
+                            text: y.label;
+                            font-size: 11px;
+                            color: Theme.ink-3;
+                        }
+                        Rectangle {
+                            x: root.today * head-track.width - 1px;
+                            y: 20px;
+                            width: 2px;
+                            height: parent.height - 20px;
+                            background: Theme.seal;
+                        }
+                        pill := Rectangle {
+                            x: root.today * head-track.width - self.width / 2;
+                            y: 7px;
+                            width: pill-text.preferred-width + 14px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: Theme.seal;
+                            pill-text := Text { text: "сегодня"; color: #FFFFFF; font-size: 11px; font-weight: 600; }
+                        }
+                    }
+                }
+                Text { width: Cols.date; text: "Ключ до"; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; }
+                Text { width: Cols.users; text: "Польз."; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        list := ListView {
+            // ширина, которую забирает вертикальная полоса прокрутки (шапка сдвигается на неё же)
+            out property <length> scrollbar-room: self.width - self.visible-width;
+            vertical-stretch: 1;
+            for r[i] in root.rows: Rectangle {
+                height: 50px;
+                background: i == root.current || r.checked ? Theme.row-sel : row-touch.has-hover ? Theme.row-hover : transparent;
+                if i == root.current: Rectangle { x: 0; width: 3px; background: Theme.seal; }
+                row-touch := TouchArea { clicked => { kbd.focus(); root.row-clicked(i); } }
+                HorizontalLayout {
+                    padding-left: Cols.pad-l;
+                    padding-right: Cols.pad-r;
+                    Rectangle {
+                        width: Cols.check;
+                        Check { x: 0; checked: r.checked; label: r.title; toggled => { root.row-toggled(i); } }
+                    }
+                    VerticalLayout {
+                        width: Cols.who;
+                        alignment: center;
+                        spacing: 1px;
+                        Text { text: r.title; font-weight: 600; color: Theme.ink; overflow: elide; }
+                        Text { text: r.subtitle; font-size: 12px; color: Theme.ink-3; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        padding-left: Cols.track-margin;
+                        padding-right: Cols.track-margin;
+                        horizontal-stretch: 1;
+                        Track { item: r; years: root.years; today: root.today; }
+                    }
+                    VerticalLayout {
+                        width: Cols.date;
+                        alignment: center;
+                        Text { text: r.until; font-weight: 600; color: r.date-color; }
+                        if r.note != "": Text { text: r.note; font-size: 11px; color: r.date-color; }
+                    }
+                    Text {
+                        width: Cols.users;
+                        text: r.users;
+                        color: Theme.ink-2;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line-soft; }
+            }
+        }
+    }
+
+    if root.rows.length == 0: Text {
+        y: 80px;
+        text: root.empty-text;
+        color: Theme.ink-3;
+        horizontal-alignment: center;
+    }
+
+    // стрелки — по строкам, пробел — флажок
+    kbd := FocusScope {
+        x: 0; y: 0; width: 0; height: 0;
+        key-pressed(e) => {
+            if e.text == Key.DownArrow && root.current < root.rows.length - 1 { root.row-clicked(root.current + 1); return accept; }
+            if e.text == Key.UpArrow && root.current > 0 { root.row-clicked(root.current - 1); return accept; }
+            if e.text == " " && root.current >= 0 { root.row-toggled(root.current); return accept; }
+            reject
+        }
+    }
+}
