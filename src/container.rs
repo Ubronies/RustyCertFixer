@@ -3,6 +3,7 @@ use crate::cert::CertInfo;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Container {
     pub dir: PathBuf,
     pub folder: String,

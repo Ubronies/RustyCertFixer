@@ -3,6 +3,7 @@ use crate::cert::{CertInfo, find_in_header, parse_der};
 use crate::winsys::{reg_get, reg_open, reg_subkeys, reg_value_names, wide};
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_READ, RegDeleteTreeW};
 
+#[derive(Clone)]
 pub struct RegContainer {
     /// Путь в виде для `reg export` и удаления: `HKLM\SOFTWARE\...`.
     pub key_path: String,

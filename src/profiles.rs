@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Registry::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+#[derive(Clone)]
 pub struct Profile {
     pub sid: String,
     pub path: PathBuf,

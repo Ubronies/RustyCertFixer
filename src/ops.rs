@@ -26,6 +26,7 @@ pub enum Action {
     DeleteRegContainer { key_path: String },
 }
 
+#[derive(Clone)]
 pub struct World {
     pub root: PathBuf,
     pub containers: Vec<Container>,

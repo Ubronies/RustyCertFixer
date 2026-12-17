@@ -9,3 +9,4 @@ pub mod store;
 pub mod cpreg;
 pub mod revoke;
 pub mod ops;
+pub mod archive;

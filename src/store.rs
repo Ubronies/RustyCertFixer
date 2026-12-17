@@ -6,6 +6,7 @@ use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, KEY_WRITE};
 
+#[derive(Clone)]
 pub struct ProvInfo {
     pub container: String,
     pub prov_name: String,
@@ -13,6 +14,7 @@ pub struct ProvInfo {
     pub key_spec: u32,
 }
 
+#[derive(Clone)]
 pub struct StoredCert {
     pub cert: CertInfo,
     pub prov: Option<ProvInfo>,
