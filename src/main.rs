@@ -34,6 +34,7 @@ fn main() {
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
         std::process::exit(1);
     }
+    if let Ok(me) = std::env::current_exe() { rcf::update::cleanup(&me); }
     if let Some(t) = trigger {
         std::process::exit(run_auto(t));
     }
