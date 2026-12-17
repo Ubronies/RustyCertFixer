@@ -44,7 +44,7 @@ fn world(root: &Path, stores: Vec<(&str, Vec<StoredCert>)>) -> World {
     }
 }
 
-struct Fake { root: PathBuf, calls: Vec<String> }
+struct Fake { root: PathBuf, calls: Vec<String>, fail_add: bool }
 impl Effects for Fake {
     fn unique_name(&mut self, fqcn: &str, _t: u32) -> Result<String, String> {
         let name = fqcn.rsplit('\\').next().unwrap();
@@ -53,6 +53,7 @@ impl Effects for Fake {
     }
     fn store_add(&mut self, loc: &str, _der: &[u8], prov: &ProvInfo) -> Result<(), String> {
         self.calls.push(format!("add {loc} {}", prov.container));
+        if self.fail_add { return Err("хранилище занято".into()); }
         Ok(())
     }
     fn store_remove(&mut self, loc: &str, _t: &[u8; 20]) -> Result<(), String> { self.calls.push(format!("remove {loc}")); Ok(()) }
@@ -275,7 +276,7 @@ fn import_copies_names_and_installs() {
     fs::write(c.join("a.backup"), b"bk").unwrap();
     let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
     let (items, _) = plan_import(&w, &[c.clone()]);
-    let mut eff = Fake { root: root.clone(), calls: vec![] };
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     let mut log = vec![];
     let zip = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap();
     assert!(zip.exists());
@@ -304,7 +305,7 @@ fn import_backs_up_sources_even_when_nothing_to_install() {
     let c = mk(&src, "k", &der(VALID), true);
     let w = world(&root, vec![]); // нет профилей — ставить некуда
     let (items, _) = plan_import(&w, &[c]);
-    let mut eff = Fake { root: root.clone(), calls: vec![] };
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     let zip = import_with(&w, &items, &mut |_| {}, &mut eff).unwrap();
     assert!(zip.to_string_lossy().ends_with("_import.zip"), "{zip:?}");
     assert!(zip_names(&zip).iter().any(|n| n == "src/0/header.key"), "{:?}", zip_names(&zip));
@@ -322,7 +323,7 @@ fn import_avoids_name_collisions() {
     let w = world(&root, vec![]);
     let (items, _) = plan_import(&w, &[a, b]);
     assert_eq!(items.len(), 2);
-    let mut eff = Fake { root: root.clone(), calls: vec![] };
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     import_with(&w, &items, &mut |_| {}, &mut eff).unwrap();
     let cs = scan(&root).unwrap();
     assert_eq!(cs.len(), 2);
@@ -339,9 +340,114 @@ fn import_failed_leaves_nothing_on_k() {
     let w = world(&root, vec![]);
     let (items, _) = plan_import(&w, &[c.clone()]);
     fs::remove_dir_all(&c).unwrap(); // источник исчез до копирования
-    let mut eff = Fake { root: root.clone(), calls: vec![] };
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     assert!(import_with(&w, &items, &mut |_| {}, &mut eff).is_err());
     assert!(scan(&root).unwrap().is_empty());
     let tmp = root.join("_RCF/tmp");
     assert!(!tmp.exists() || fs::read_dir(&tmp).unwrap().count() == 0);
+}
+
+#[test]
+fn duplicate_in_archive_prefers_complete_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, root) = (t.path().join("src"), t.path().join("K"));
+    fs::create_dir_all(&root).unwrap();
+    let d = der(VALID);
+    let inc = mk(&src, "a-inc", &d, false);
+    let full = mk(&src, "b-full", &d, true);
+    let w = world(&root, vec![]);
+    let (items, msgs) = plan_import(&w, &[inc.clone(), full.clone()]);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].src, full);
+    assert!(items[0].complete);
+    assert!(msgs.iter().any(|m| m.contains("a-inc") && m.contains("копия уже есть в архиве")), "{msgs:?}");
+    assert!(msgs.iter().all(|m| !m.contains("уже есть на K") && !m.contains("неполный")), "{msgs:?}");
+    // и наоборот: полная первая, неполная вторая — остаётся полная
+    let (items, msgs) = plan_import(&w, &[full.clone(), inc]);
+    assert_eq!(items[0].src, full);
+    assert!(msgs.iter().any(|m| m.contains("a-inc") && m.contains("копия уже есть в архиве")), "{msgs:?}");
+}
+
+#[test]
+fn install_failure_reports_zip_and_count() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, root) = (t.path().join("src"), t.path().join("K"));
+    fs::create_dir_all(&root).unwrap();
+    let c = mk(&src, "k", &der(VALID), true);
+    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
+    let (items, _) = plan_import(&w, &[c]);
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: true };
+    let mut log = vec![];
+    let e = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap_err();
+    assert!(e.contains("Скопировано папок: 1"), "{e}");
+    assert!(e.contains("_import.zip"), "{e}");
+    assert!(log.iter().any(|m| m.contains("скопирован как")), "{log:?}");
+    assert_eq!(scan(&root).unwrap().len(), 1, "скопированное остаётся на K");
+}
+
+#[test]
+fn zip_bomb_rejected() {
+    assert!(size_ok(MAX_FILE, 0).is_ok());
+    assert!(size_ok(MAX_FILE + 1, 0).is_err());
+    assert!(size_ok(MAX_FILE, MAX_TOTAL - MAX_FILE + 1).is_err());
+    let t = tempfile::tempdir().unwrap();
+    let z = t.path().join("in.zip");
+    let big = vec![0u8; MAX_FILE as usize + 1];
+    make_zip(&z, &[("big.key", &big)], true);
+    let out = t.path().join("out");
+    let e = extract(&z, &out).unwrap_err();
+    assert!(e.contains("слишком большой файл в архиве"), "{e}");
+    assert!(!out.join("big.key").exists());
+}
+
+#[test]
+fn windows_device_names_and_trailing_dots_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    for bad in ["CON", "nul.key", "dir/Aux.txt", "com1", "LPT9.x", "a./x.key", "a /x.key", "dir./"] {
+        let z = t.path().join("in.zip");
+        fs::write(&z, raw_zip(bad.as_bytes(), b"q")).unwrap();
+        let e = extract(&z, &t.path().join("out")).unwrap_err();
+        assert!(e.contains("небезопас"), "{bad}: {e}");
+    }
+    // обычные имена, в том числе похожие, проходят
+    let z = t.path().join("ok.zip");
+    make_zip(&z, &[("console/com10.key", b"1"), ("lpt/x.key", b"2")], false);
+    extract(&z, &t.path().join("ok")).unwrap();
+}
+
+#[test]
+fn preexisting_valid_container_is_not_installed() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, root) = (t.path().join("src"), t.path().join("K"));
+    mk(&root, "old.000", &der(VALID), true); // уже на K, не установлен, не импортируется
+    let c = mk(&src, "k", &der(VALID), true);
+    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
+    let (items, _) = plan_import(&w, &[c]);
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
+    import_with(&w, &items, &mut |_| {}, &mut eff).unwrap();
+    let adds: Vec<_> = eff.calls.iter().filter(|c| c.starts_with("add")).collect();
+    assert_eq!(adds.len(), 1, "{:?}", eff.calls);
+    assert!(!adds[0].contains("recv"), "поставлен старый контейнер: {adds:?}");
+}
+
+#[test]
+fn item_is_skipped_when_no_folder_name_left() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, root) = (t.path().join("src"), t.path().join("K"));
+    fs::create_dir_all(&root).unwrap();
+    let d = der(VALID);
+    let cert = parse_der(&d).unwrap();
+    let mut taken = std::collections::HashSet::new();
+    while let Some(n) = rcf::naming::folder_name(&cert, &taken) {
+        fs::create_dir_all(root.join(&n)).unwrap(); // занятая папка без name.key
+        taken.insert(n);
+    }
+    let c = mk(&src, "k", &d, true);
+    let w = world(&root, vec![]);
+    let (items, _) = plan_import(&w, &[c]);
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
+    let mut log = vec![];
+    let e = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap_err();
+    assert!(e.contains("ничего не скопировано"), "{e}");
+    assert!(log.iter().any(|m| m.contains("не удалось подобрать имя")), "{log:?}");
 }

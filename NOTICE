@@ -1,0 +1,3 @@
+Распаковка rar в RCF использует исходный код UnRAR (RARLAB) на его собственной лицензии;
+код применяется только для распаковки, создавать rar-архивы им нельзя.
+Rar extraction in RCF uses the UnRAR source code by RARLAB under its own licence (extraction only).

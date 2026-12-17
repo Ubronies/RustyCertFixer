@@ -36,10 +36,23 @@ fn safe_rel(name: &str) -> Result<PathBuf, String> {
     if n.starts_with('/') || n.contains('\0') { return Err(bad()); }
     let mut p = PathBuf::new();
     for part in n.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        if part == ".." || part.contains(':') { return Err(bad()); }
+        // имена устройств Windows (с любым расширением) и компоненты с точкой или пробелом на конце
+        let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if part == ".." || part.contains(':') || device || part.ends_with('.') || part.ends_with(' ') { return Err(bad()); }
         p.push(part);
     }
     Ok(p)
+}
+
+pub const MAX_FILE: u64 = 10 * 1024 * 1024;
+pub const MAX_TOTAL: u64 = 200 * 1024 * 1024;
+const TOO_BIG: &str = "слишком большой файл в архиве";
+
+/// Защита от архивов-бомб: файл не больше `MAX_FILE`, весь архив не больше `MAX_TOTAL`.
+pub fn size_ok(entry: u64, total_before: u64) -> Result<(), String> {
+    if entry > MAX_FILE || total_before.saturating_add(entry) > MAX_TOTAL { Err(TOO_BIG.into()) } else { Ok(()) }
 }
 
 fn write_file(into: &Path, rel: &Path, data: &[u8]) -> Result<(), String> {
@@ -71,9 +84,9 @@ pub fn extract(path: &Path, into: &Path) -> Result<(), String> {
     else { Err("Неизвестный формат: нужен zip, rar или папка".into()) }
 }
 
-// shortcut: распаковка целиком в память по файлу, без лимита размера; в архиве с ключами файлы по килобайту
 fn extract_zip(path: &Path, into: &Path) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(fs::File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut total = 0u64;
     for i in 0..z.len() {
         let (raw, enc) = {
             let f = z.by_index_raw(i).map_err(|e| e.to_string())?;
@@ -88,26 +101,39 @@ fn extract_zip(path: &Path, into: &Path) -> Result<(), String> {
             fs::create_dir_all(into.join(&rel)).map_err(|e| e.to_string())?;
             continue;
         }
+        size_ok(f.size(), total)?;
         let mut buf = vec![];
-        f.read_to_end(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+        // заявленный размер в заголовке может лгать — читаем не больше лимита
+        f.by_ref().take(MAX_FILE + 1).read_to_end(&mut buf).map_err(|e| format!("{name}: {e}"))?;
+        size_ok(buf.len() as u64, total)?;
+        total += buf.len() as u64;
         write_file(into, &rel, &buf)?;
     }
     Ok(())
 }
 
 fn extract_rar(path: &Path, into: &Path) -> Result<(), String> {
-    let mut ar = unrar::Archive::new(path).open_for_processing().map_err(|e| format!("{NO_7Z} ({e})"))?;
+    use unrar::error::Code;
+    let fail = |e: unrar::error::UnrarError| match e.code {
+        Code::MissingPassword | Code::BadPassword => NO_7Z.to_string(),
+        _ => format!("не удалось прочитать архив rar: {e}"),
+    };
+    let mut ar = unrar::Archive::new(path).open_for_processing().map_err(fail)?;
+    let mut total = 0u64;
     loop {
-        let h = match ar.read_header() {
-            Ok(Some(h)) => h,
-            Ok(None) => return Ok(()),
-            Err(e) => return Err(format!("{NO_7Z} ({e})")),
+        let h = match ar.read_header().map_err(fail)? {
+            Some(h) => h,
+            None => return Ok(()),
         };
         let e = h.entry();
         if e.is_encrypted() { return Err(NO_7Z.into()); }
-        if !e.is_file() { ar = h.skip().map_err(|e| e.to_string())?; continue; }
+        if !e.is_file() { ar = h.skip().map_err(fail)?; continue; }
         let rel = safe_rel(&e.filename.to_string_lossy())?;
-        let (data, next) = h.read().map_err(|e| e.to_string())?;
+        // shortcut: unrar читает файл в память целиком, поэтому лимит — по заявленному размеру; при росте лимитов читать потоком
+        size_ok(e.unpacked_size, total)?;
+        let (data, next) = h.read().map_err(fail)?;
+        size_ok(data.len() as u64, total)?;
+        total += data.len() as u64;
         write_file(into, &rel, &data)?;
         ar = next;
     }
@@ -135,18 +161,28 @@ pub fn plan_import(w: &World, found: &[PathBuf]) -> (Vec<ImportItem>, Vec<String
             msgs.push(format!("{f}: нет сертификата"));
             continue;
         };
-        let have = w.containers.iter().any(|c| c.cert.as_ref().is_some_and(|x| x.thumbprint == cert.thumbprint && !c.cert_from_cer))
-            || items.iter().any(|i| i.cert.thumbprint == cert.thumbprint);
-        if have { msgs.push(format!("{f}: уже есть на K")); continue; }
+        if w.containers.iter().any(|c| c.cert.as_ref().is_some_and(|x| x.thumbprint == cert.thumbprint && !c.cert_from_cer)) {
+            msgs.push(format!("{f}: уже есть на K"));
+            continue;
+        }
         let d = cert.expires();
         if d < w.now {
             msgs.push(format!("{f}: истёк {:02}.{:02}.{}", d.day(), d.month() as u8, d.year()));
             continue;
         }
         let complete = FILES.iter().all(|n| src.join(n).is_file());
-        if !complete { msgs.push(format!("{f}: неполный контейнер")); }
-        items.push(ImportItem { src: src.clone(), cert, complete });
+        let new = ImportItem { src: src.clone(), cert, complete };
+        // дубль внутри архива: оставляем полную копию, а не неполную
+        match items.iter().position(|i| i.cert.thumbprint == new.cert.thumbprint) {
+            None => items.push(new),
+            Some(p) if !items[p].complete && new.complete => {
+                msgs.push(format!("{}: копия уже есть в архиве", folder_of(&items[p].src)));
+                items[p] = new;
+            }
+            Some(_) => msgs.push(format!("{f}: копия уже есть в архиве")),
+        }
     }
+    for i in items.iter().filter(|i| !i.complete) { msgs.push(format!("{}: неполный контейнер", folder_of(&i.src))); }
     (items, msgs)
 }
 
@@ -206,5 +242,6 @@ pub fn import_with(w: &World, items: &[ImportItem], log: &mut dyn FnMut(&str), e
     let acts: Vec<Action> = plan_install(&w2, None).into_iter()
         .filter(|a| matches!(a, Action::Install { thumb, .. } if thumbs.contains(thumb))).collect();
     if acts.is_empty() { return Ok(backup); }
-    execute_with(&w2, &acts, "install", log, eff)
+    execute_with(&w2, &acts, "install", log, eff).map_err(|e| format!(
+        "{e}. Скопировано папок: {}, копия полученного: {}", thumbs.len(), backup.display()))
 }
