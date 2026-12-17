@@ -1,15 +1,33 @@
 //! Окно: переносит `view.rs` в Slint и запускает работу в фоновых потоках. Логика «данные → вид» — в `view.rs`.
 use crate::{Details, KeyRow, MainWindow, YearMark};
-use rcf::ops::{Action, World};
+use rcf::archive::{self, ImportItem};
+use rcf::keytest::KeyTest;
+use rcf::ops::{self, Action, World};
+use rcf::revoke::{self, Revocation};
 use rcf::settings::Settings;
 use rcf::status::Status;
+use rcf::token::TokenContainer;
 use rcf::view::{self, Axis, Filter, RevCache};
+use rcf::world::LoadError;
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use time::OffsetDateTime;
+
+const ROOT: &str = r"K:\";
+const AUTO_BUSY: &str = "Идёт автоматическая обработка, попробуйте позже";
+
+/// Что ждёт «Выполнить» в окне подтверждения.
+enum Pending {
+    Exec { action: &'static str, label: &'static str, plan: Vec<Action> },
+    Import { items: Vec<ImportItem>, tmp: PathBuf },
+    Token { list: Vec<TokenContainer> },
+    /// только сообщение; распакованное удаляется при закрытии
+    Info { tmp: Option<PathBuf> },
+}
 
 #[derive(Default)]
 struct State {
@@ -26,6 +44,7 @@ struct State {
     /// выбранный контейнер (индекс в `world.containers`)
     current: Option<usize>,
     rows: Rc<VecModel<KeyRow>>,
+    pending: Option<Pending>,
 }
 
 thread_local! {
@@ -159,6 +178,371 @@ fn wire_view(ui: &MainWindow) {
     ui.on_query_changed(move || refresh(&weak.unwrap()));
 }
 
+fn now() -> OffsetDateTime { OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()) }
+
+fn log(l: &str) { rcf::applog::log(l) }
+
+/// Строка внизу: результат или ошибка.
+fn show(ui: &MainWindow, text: &str, err: bool) {
+    ui.set_status_line(text.into());
+    ui.set_status_kind(if err { 2 } else { 0 });
+}
+
+/// Работа в фоновом потоке; `done` — в потоке окна. Пока идёт, кнопки действий выключены.
+fn spawn<R: Send + 'static>(ui: &MainWindow, busy: &str, job: impl FnOnce() -> R + Send + 'static,
+    done: impl FnOnce(&MainWindow, R) + Send + 'static) {
+    ui.set_busy(true);
+    ui.set_status_line(busy.into());
+    ui.set_status_kind(1);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_busy(false);
+            match r {
+                Ok(r) => done(&ui, r),
+                Err(_) => show(&ui, "Внутренняя ошибка: операция прервана. Проверьте результат и журнал", true),
+            }
+        });
+    });
+}
+
+type Loaded = Result<(World, Vec<Action>), LoadError>;
+
+/// Снимок системы и план имён к нему (для превью в карточке).
+fn load() -> Loaded {
+    let w = rcf::world::load_world(Path::new(ROOT), now(), false, &mut log)?;
+    let plan = ops::plan_rename(&w, &mut log);
+    Ok((w, plan))
+}
+
+fn apply_load(ui: &MainWindow, r: Loaded) {
+    ui.set_loading(false);
+    let err = match r {
+        Ok((w, plan)) => {
+            with(|s| {
+                s.checked.retain(|d| w.containers.iter().any(|c| &c.dir == d));
+                // выбранная строка остаётся выбранной, если папка на месте
+                let cur = s.current.and_then(|i| s.world.as_ref()?.containers.get(i).map(|c| c.dir.clone()));
+                s.current = cur.and_then(|d| w.containers.iter().position(|c| c.dir == d));
+                s.world = Some(Arc::new(w));
+                s.rename_plan = plan;
+            });
+            ui.set_no_k(false);
+            None
+        }
+        Err(LoadError::NoK) => {
+            with(|s| { s.world = None; s.current = None; });
+            ui.set_no_k(true);
+            None
+        }
+        Err(LoadError::Other(e)) => Some(e),
+    };
+    refresh(ui);
+    match err {
+        Some(e) => show(ui, &e, true),
+        None => show(ui, rcf::applog::recent(1).last().map_or("", |l| l.as_str()), false),
+    }
+}
+
+fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и хранилища пользователей…", load, apply_load); }
+
+/// Меняющая работа: мьютекс авторежима берётся и отпускается в этом же потоке, после работы снимок перечитывается.
+fn mutate(ui: &MainWindow, busy: &str, job: impl FnOnce(&World) -> Result<String, String> + Send + 'static) {
+    let Some(w) = with(|s| s.world.clone()) else { return };
+    spawn(ui, busy, move || {
+        let Some(lock) = rcf::auto::auto_lock(30_000) else { return (Err(AUTO_BUSY.to_string()), None) };
+        let r = job(&w);
+        let reloaded = load();
+        drop(lock);
+        (r, Some(reloaded))
+    }, |ui, (r, reloaded)| {
+        if r.is_ok() { with(|s| s.checked.clear()); }
+        if let Some(l) = reloaded { apply_load(ui, l); }
+        match r {
+            Ok(m) => { log(&m); show(ui, &m, false) }
+            Err(e) => { log(&e); show(ui, &e, true) }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm(ui: &MainWindow, title: &str, body: &str, warn: &str, zip: &str, choices: Vec<String>, run_text: &str, p: Pending) {
+    let demo = with(|s| s.demo);
+    let can_run = !matches!(p, Pending::Info { .. }) && !demo;
+    ui.set_confirm_title(title.into());
+    ui.set_confirm_body(body.into());
+    ui.set_confirm_warn(if demo && !matches!(p, Pending::Info { .. }) { "Демо-режим: действие не выполняется".into() } else { warn.into() });
+    ui.set_confirm_zip(zip.into());
+    ui.set_confirm_choices(ModelRc::new(VecModel::from(choices.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+    ui.set_confirm_choice(0);
+    ui.set_confirm_run_text(run_text.into());
+    ui.set_confirm_can_run(can_run);
+    ui.set_confirm_visible(true);
+    with(|s| s.pending = Some(p));
+}
+
+fn remove_tmp(tmp: PathBuf) { std::thread::spawn(move || { let _ = std::fs::remove_dir_all(tmp); }); }
+
+/// План действия, сужённый до выбранных строк, — в подтверждение.
+fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, plan: impl FnOnce(&World, &[Action]) -> Vec<Action>, only: Option<usize>, empty: &str) {
+    let Some((w, plan)) = with(|s| {
+        let w = s.world.clone()?;
+        let sel = only.map_or_else(|| selection(s), |i| vec![i]);
+        let p = view::for_selection(&w, plan(&w, &s.rename_plan), &sel);
+        Some((w, p))
+    }) else { return };
+    if plan.is_empty() { return show(ui, empty, false); }
+    let warn = if action.starts_with("delete") && !w.incomplete.is_empty() {
+        format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", "))
+    } else { String::new() };
+    let n = plan.len();
+    confirm(ui, &format!("{label}: {}", view::plural(n, "действие", "действия", "действий")),
+        &ops::describe(&w, &plan), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить", Pending::Exec { action, label, plan });
+}
+
+fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
+
+fn explorer(arg: &str) {
+    use std::os::windows::process::CommandExt;
+    // explorer.exe из папки Windows, не из PATH
+    let exe = rcf::winsys::system_dir().parent().map_or_else(|| PathBuf::from(r"C:\Windows"), Path::to_path_buf).join("explorer.exe");
+    let _ = std::process::Command::new(exe).raw_arg(arg).spawn();
+}
+
+fn copy_from_token(w: &World, src: &TokenContainer) -> Result<String, String> {
+    let cert = src.cert.as_ref().ok_or("У ключа на токене нет сертификата: копию не назвать")?;
+    let taken: HashSet<String> = w.containers.iter().map(|c| c.name.clone()).collect();
+    let name = rcf::naming::container_name(cert, &taken);
+    let dir = rcf::token::copy_to_root(src, &w.root, &name)?;
+    log(&format!("С токена {} скопирован ключ в {} ({name})", src.reader, dir.display()));
+    let w2 = rcf::world::load_world(&w.root, now(), false, &mut log).map_err(|e| e.to_string())?;
+    let plan: Vec<Action> = ops::plan_install(&w2, None).into_iter()
+        .filter(|a| matches!(a, Action::Install { thumb, .. } if *thumb == cert.thumbprint)).collect();
+    if plan.is_empty() { return Ok(format!("Готово: ключ скопирован в {}", dir.display())); }
+    let zip = ops::execute(&w2, &plan, "install", &mut log)?;
+    Ok(format!("Готово: ключ скопирован в {} и установлен, копия: {}", dir.display(), zip.display()))
+}
+
+fn start_import(ui: &MainWindow, path: PathBuf) {
+    let Some(w) = with(|s| s.world.clone()) else { return };
+    let ts = now().format(time::macros::format_description!("[year][month][day]-[hour][minute][second]")).unwrap_or_default();
+    let tmp = w.root.join("_RCF").join("tmp").join(format!("import-{ts}"));
+    spawn(ui, "Распаковываю и ищу ключи…", move || {
+        let Some(_lock) = rcf::auto::auto_lock(30_000) else { return Err(AUTO_BUSY.to_string()) };
+        if let Err(e) = archive::extract(&path, &tmp) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+        let found = archive::find_containers(&tmp);
+        let (items, msgs) = archive::plan_import(&w, &found);
+        Ok((items, msgs, tmp))
+    }, |ui, r| match r {
+        Err(e) => show(ui, &e, true),
+        Ok((items, msgs, tmp)) => {
+            show(ui, "", false);
+            if items.is_empty() {
+                let body = if msgs.is_empty() { "В архиве не найдено ни одного контейнера".into() } else { msgs.join("\n") };
+                return confirm(ui, "Добавлять нечего", &body, "", "", vec![], "", Pending::Info { tmp: Some(tmp) });
+            }
+            let mut body: Vec<String> = items.iter().map(|i| format!("{}: {}, до {}{}",
+                i.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                i.cert.cn, view::date(i.cert.expires()), if i.complete { "" } else { " (неполный)" })).collect();
+            if !msgs.is_empty() { body.push(String::new()); body.push("Пропущено:".into()); body.extend(msgs); }
+            let root = with(|s| s.world.as_ref().map(|w| w.root.clone())).unwrap_or_else(|| PathBuf::from(ROOT));
+            confirm(ui, &format!("Добавить на K: {}", items.len()), &body.join("\n"), "", &view::backup_hint(&root, "import"),
+                vec![], "Добавить", Pending::Import { items, tmp });
+        }
+    });
+}
+
+fn wire_actions(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    ui.on_reload(move || start_load(&weak.unwrap()));
+
+    let weak = ui.as_weak();
+    ui.on_act_rename(move || ask_exec(&weak.unwrap(), "rename", "Привести имена", |_, rp| rp.to_vec(), None, "Имена уже в порядке"));
+    let weak = ui.as_weak();
+    ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить всем", |w, _| ops::plan_install(w, None), None,
+        "Все действующие сертификаты уже установлены"));
+    let weak = ui.as_weak();
+    ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие", |w, _| ops::plan_delete_expired(w), None,
+        "Истёкших среди выбранных нет"));
+    let weak = ui.as_weak();
+    ui.on_delete_one(move || {
+        let Some(cur) = with(|s| s.current) else { return };
+        ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w), Some(cur),
+            "Удалять нечего: удаляются только истёкшие ключи с сертификатом в контейнере");
+    });
+
+    let weak = ui.as_weak();
+    ui.on_act_revoke(move || {
+        let ui = weak.unwrap();
+        let mut certs: Vec<([u8; 20], Vec<u8>)> = with(|s| {
+            let Some(w) = &s.world else { return vec![] };
+            selection(s).iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| (c.thumbprint, c.der.clone())).collect()
+        });
+        certs.sort();
+        certs.dedup_by(|a, b| a.0 == b.0);
+        if certs.is_empty() { return show(&ui, "Нет сертификатов для проверки", false); }
+        spawn(&ui, &format!("Проверяю отзыв: {} серт.…", certs.len()), move || {
+            certs.into_iter().map(|(t, der)| (t, revoke::check(&der, 15_000))).collect::<Vec<_>>()
+        }, |ui, res| {
+            let revoked = res.iter().filter(|r| r.1 == Revocation::Revoked).count();
+            let unknown = res.iter().filter(|r| matches!(r.1, Revocation::Unknown(_))).count();
+            let n = res.len();
+            with(|s| s.cache.extend(res));
+            refresh(ui);
+            show(ui, &format!("Отзыв проверен: {n}, отозвано {revoked}, не удалось проверить {unknown}"), false);
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_copy_inn(move || {
+        let ui = weak.unwrap();
+        let inn = with(|s| current_container(s).and_then(|(w, i)| w.containers[i].cert.as_ref()?.inn.clone()));
+        if let Some(inn) = inn {
+            match rcf::winsys::set_clipboard(&inn) { Ok(()) => show(&ui, "ИНН скопирован", false), Err(e) => show(&ui, &e, true) }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_copy_thumb(move || {
+        let ui = weak.unwrap();
+        let t = with(|s| current_container(s).and_then(|(w, i)| w.containers[i].cert.as_ref().map(|c| view::thumb_hex(&c.thumbprint))));
+        if let Some(t) = t {
+            match rcf::winsys::set_clipboard(&t) { Ok(()) => show(&ui, "Отпечаток скопирован", false), Err(e) => show(&ui, &e, true) }
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_test_key(move || {
+        let ui = weak.unwrap();
+        if with(|s| s.demo) { return; }
+        let Some((fqcn, prov_type)) = with(|s| current_container(s).and_then(|(w, i)| {
+            let c = &w.containers[i];
+            Some((rcf::container::reader_fqcn(&w.root, &c.name), rcf::store::prov_for(c.cert.as_ref()?, "").prov_type))
+        })) else { return };
+        spawn(&ui, "Проверяю ключ: введите ПИН в окне КриптоПро…", move || rcf::keytest::test_key(&fqcn, prov_type), |ui, r| match r {
+            KeyTest::Ok => show(ui, "Ключ открывается", false),
+            KeyTest::WrongPin => show(ui, "Неверный ПИН", true),
+            KeyTest::Cancelled => show(ui, "Проверка ключа отменена", false),
+            KeyTest::Failed(e) => show(ui, &format!("Ключ не открылся: {e}"), true),
+        });
+    });
+    let weak = ui.as_weak();
+    ui.on_show_on_k(move || {
+        let ui = weak.unwrap();
+        let Some(dir) = with(|s| current_container(s).map(|(w, i)| w.containers[i].dir.clone())) else { return };
+        if !dir.is_dir() { return show(&ui, &format!("Папки {} нет на диске", dir.display()), true); }
+        explorer(&format!("/select,\"{}\"", dir.display()));
+    });
+    let weak = ui.as_weak();
+    ui.on_open_backups(move || {
+        let ui = weak.unwrap();
+        let root = with(|s| s.world.as_ref().map(|w| w.root.clone())).unwrap_or_else(|| PathBuf::from(ROOT));
+        let dir = root.join("_RCF").join("backup");
+        if !dir.is_dir() { return show(&ui, "Копий ещё нет: они появятся после первого действия", false); }
+        explorer(&format!("\"{}\"", dir.display()));
+    });
+
+    let weak = ui.as_weak();
+    ui.on_add_archive(move || {
+        let ui = weak.unwrap();
+        if let Some(p) = rfd::FileDialog::new().set_title("Архив с ключами").add_filter("Архив zip или rar", &["zip", "rar"]).pick_file() {
+            start_import(&ui, p);
+        }
+    });
+    let weak = ui.as_weak();
+    ui.on_add_folder(move || {
+        let ui = weak.unwrap();
+        if let Some(p) = rfd::FileDialog::new().set_title("Папка с ключами").pick_folder() { start_import(&ui, p); }
+    });
+    let weak = ui.as_weak();
+    ui.on_add_token(move || {
+        spawn(&weak.unwrap(), "Ищу ключи на токенах…", rcf::token::list_token_containers, |ui, list| {
+            show(ui, "", false);
+            if list.is_empty() { return show(ui, "Ключей на токенах не найдено: вставьте токен и повторите", false); }
+            let choices = list.iter().map(|t| match &t.cert {
+                Some(c) => format!("{}: {}, до {}", t.reader, c.cn, view::date(c.expires())),
+                None => format!("{}: без сертификата", t.reader),
+            }).collect();
+            let root = with(|s| s.world.as_ref().map(|w| w.root.clone())).unwrap_or_else(|| PathBuf::from(ROOT));
+            confirm(ui, "Скопировать ключ с токена на K",
+                "КриптоПро спросит ПИН токена и пароль для копии. Копия получит имя по правилам и будет установлена всем пользователям.",
+                "", &view::backup_hint(&root, "install"), choices, "Скопировать", Pending::Token { list });
+        });
+    });
+
+    let weak = ui.as_weak();
+    ui.on_confirm_cancel(move || {
+        let ui = weak.unwrap();
+        ui.set_confirm_visible(false);
+        if let Some(Pending::Import { tmp, .. } | Pending::Info { tmp: Some(tmp) }) = with(|s| s.pending.take()) { remove_tmp(tmp); }
+    });
+    let weak = ui.as_weak();
+    ui.on_confirm_run(move || {
+        let ui = weak.unwrap();
+        let choice = ui.get_confirm_choice().max(0) as usize;
+        ui.set_confirm_visible(false);
+        let (Some(p), false) = with(|s| (s.pending.take(), s.demo)) else { return };
+        match p {
+            Pending::Exec { action, label, plan } => mutate(&ui, &format!("{label}…"), move |w| {
+                ops::execute(w, &plan, action, &mut log).map(|z| format!("Готово, копия: {}", z.display()))
+            }),
+            Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w| {
+                let r = archive::import(w, &items, &mut log);
+                let _ = std::fs::remove_dir_all(&tmp);
+                r.map(|z| format!("Готово, копия: {}", z.display()))
+            }),
+            Pending::Token { list } => {
+                let Some(src) = list.get(choice).cloned() else { return };
+                mutate(&ui, "Копирую с токена: следуйте окнам КриптоПро…", move |w| copy_from_token(w, &src));
+            }
+            Pending::Info { tmp } => if let Some(t) = tmp { remove_tmp(t) },
+        }
+    });
+
+    let weak = ui.as_weak();
+    ui.on_open_settings(move || {
+        let ui = weak.unwrap();
+        let st = with(|s| s.settings.clone());
+        ui.set_s_auto(st.auto);
+        ui.set_s_auto_delete(st.auto_delete);
+        ui.set_s_auto_update(st.auto_update);
+        ui.set_s_days(st.soon_days.clamp(1, 365) as i32);
+        ui.set_settings_visible(true);
+    });
+    let weak = ui.as_weak();
+    ui.on_save_settings(move || {
+        let ui = weak.unwrap();
+        let (old, demo) = with(|s| (s.settings.clone(), s.demo));
+        if demo { return; }
+        let new = Settings {
+            auto: ui.get_s_auto(),
+            auto_delete: ui.get_s_auto_delete(),
+            auto_update: ui.get_s_auto_update(),
+            soon_days: (ui.get_s_days() as i64).clamp(1, 365),
+        };
+        ui.set_settings_visible(false);
+        if new.auto == old.auto { return save_settings(&ui, new, None); }
+        let want = new.auto;
+        spawn(&ui, if want { "Создаю задачи Планировщика…" } else { "Удаляю задачи Планировщика…" },
+            move || rcf::task::task_set(want), move |ui, r| match r {
+                Ok(()) => save_settings(ui, new, None),
+                // авторежим остаётся как был, остальное сохраняем
+                Err(e) => save_settings(ui, Settings { auto: !want, ..new }, Some(format!("Планировщик: {e}"))),
+            });
+    });
+}
+
+fn save_settings(ui: &MainWindow, st: Settings, err: Option<String>) {
+    ui.set_s_auto(st.auto);
+    if let Err(e) = st.save() { return show(ui, &format!("Настройки не сохранены: {e}"), true); }
+    log(&format!("Настройки: авторежим {}, удалять истёкшие {}, обновлять {}, порог {} дн.", st.auto, st.auto_delete, st.auto_update, st.soon_days));
+    with(|s| s.settings = st);
+    refresh(ui);
+    match err { Some(e) => show(ui, &e, true), None => show(ui, "Настройки сохранены", false) }
+}
+
 /// `demo` — выдуманный снимок (`--demo` в отладочной сборке): действия не выполняются.
 pub fn run(demo: Option<(World, RevCache)>) {
     let ui = MainWindow::new().unwrap();
@@ -169,17 +553,33 @@ pub fn run(demo: Option<(World, RevCache)>) {
     });
     ui.set_demo(demo.is_some());
     wire_view(&ui);
-    if let Some((w, cache)) = demo {
-        with(|s| {
-            s.rename_plan = rcf::ops::plan_rename(&w, &mut |_| {});
-            s.current = Some(6);
-            s.checked = [&w.containers[2], &w.containers[4], &w.containers[5]].iter().map(|c| c.dir.clone()).collect();
-            s.cache = cache;
-            s.world = Some(Arc::new(w));
-        });
-        ui.set_loading(false);
-        ui.set_status_line(r"03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip".into());
-        refresh(&ui);
+    wire_actions(&ui);
+    // посреди операции окно не закрывается: прерванная запись хуже ожидания
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        let ui = weak.unwrap();
+        if ui.get_busy() {
+            show(&ui, "Дождитесь окончания операции", true);
+            ui.set_status_kind(1);
+            slint::CloseRequestResponse::KeepWindowShown
+        } else {
+            slint::CloseRequestResponse::HideWindow
+        }
+    });
+    match demo {
+        Some((w, cache)) => {
+            with(|s| {
+                s.rename_plan = ops::plan_rename(&w, &mut |_| {});
+                s.current = Some(6);
+                s.checked = [&w.containers[2], &w.containers[4], &w.containers[5]].iter().map(|c| c.dir.clone()).collect();
+                s.cache = cache;
+                s.world = Some(Arc::new(w));
+            });
+            ui.set_loading(false);
+            ui.set_status_line(r"03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip".into());
+            refresh(&ui);
+        }
+        None => start_load(&ui),
     }
     ui.run().unwrap();
 }

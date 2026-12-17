@@ -252,6 +252,8 @@ fn small_texts() {
     assert_eq!(count_text(12), "12 контейнеров");
     assert_eq!(count_text(50), "50 контейнеров");
     assert_eq!(count_text(22), "22 контейнера");
+    assert_eq!(plural(11, "действие", "действия", "действий"), "11 действий");
+    assert_eq!(plural(21, "действие", "действия", "действий"), "21 действие");
     assert_eq!(thumb_hex(&[0xAB; 20]), "AB".repeat(20));
     assert_eq!(backup_hint(Path::new(r"K:\"), "rename"), r"K:\_RCF\backup\<дата>_<время>_rename.zip");
     assert_eq!(revocation_text(Some(&Revocation::Unknown("нет корня".into()))), "не проверен: нет корня");

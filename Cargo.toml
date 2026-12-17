@@ -23,6 +23,7 @@ time = { version = "0.3", features = ["macros", "formatting", "parsing", "local-
 toml = "1.2.3"
 unrar = "0.5.8"
 x509-parser = "0.18.1"
+rfd = { version = "0.15", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dependencies.windows-sys]

@@ -1,4 +1,5 @@
 // Главное окно RCF по макету docs/design/mockup.html.
+import { Palette } from "std-widgets.slint";
 import { Theme, Btn, Dot } from "theme.slint";
 import { KeyList, KeyRow, YearMark } from "keylist.slint";
 import { DetailsPane, Details } from "details.slint";
@@ -63,6 +64,8 @@ export component MainWindow inherits Window {
     background: Theme.paper;
     default-font-family: "Segoe UI";
     default-font-size: 13px;
+    // палитра макета светлая: стандартные виджеты (поле дней, прокрутка) не переходят в тёмную тему Windows
+    init => { Palette.color-scheme = ColorScheme.light; }
 
     in property <bool> demo;
     in property <bool> busy;

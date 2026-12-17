@@ -198,14 +198,17 @@ pub fn for_selection(w: &World, plan: Vec<Action>, sel: &[usize]) -> Vec<Action>
 
 pub fn thumb_hex(t: &[u8; 20]) -> String { t.iter().map(|b| format!("{b:02X}")).collect() }
 
-pub fn count_text(n: usize) -> String {
+/// «1 контейнер», «3 контейнера», «12 контейнеров».
+pub fn plural(n: usize, one: &str, few: &str, many: &str) -> String {
     let w = match (n % 10, n % 100) {
-        (1, r) if r != 11 => "контейнер",
-        (2..=4, r) if !(12..=14).contains(&r) => "контейнера",
-        _ => "контейнеров",
+        (1, r) if r != 11 => one,
+        (2..=4, r) if !(12..=14).contains(&r) => few,
+        _ => many,
     };
     format!("{n} {w}")
 }
+
+pub fn count_text(n: usize) -> String { plural(n, "контейнер", "контейнера", "контейнеров") }
 
 /// Куда ляжет копия: точное имя знает только `Backup::begin` в момент записи.
 pub fn backup_hint(root: &Path, action: &str) -> String {
