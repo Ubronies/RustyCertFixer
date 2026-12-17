@@ -535,6 +535,7 @@ fn after_delete_drops_folders_store_certs_and_registry() {
             vec![("S-1", vec![stored(&e), stored(&ok)]), (LOCAL_MACHINE, vec![stored(&e)])])
     };
     let a = after_delete(&w, &[
+        Action::Relink { thumb: [2; 20], old_fqcn: "x".into(), new_fqcn: r"\\.\FAT12_K\ok-name".into() },
         Action::DeleteDir { dir: r.join("e1") },
         Action::DeleteStoreCert { loc: "S-1".into(), thumb: [1; 20] },
         Action::DeleteStoreCert { loc: LOCAL_MACHINE.into(), thumb: [1; 20] },
@@ -543,4 +544,6 @@ fn after_delete_drops_folders_store_certs_and_registry() {
     assert_eq!(a.containers.iter().map(|c| c.folder.as_str()).collect::<Vec<_>>(), ["ok"]);
     assert_eq!(a.stores.iter().map(|(l, v)| (l.as_str(), v.len())).collect::<Vec<_>>(), [("S-1", 1), (LOCAL_MACHINE, 0)]);
     assert!(a.reg.is_empty());
+    // ссылка `x` сертификата 2 переведена, как сделает шаг удаления
+    assert_eq!(a.stores[0].1[0].prov.as_ref().unwrap().container, r"\\.\FAT12_K\ok-name");
 }

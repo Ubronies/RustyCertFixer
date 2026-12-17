@@ -20,6 +20,7 @@ fn only_leaf_is_revoked_and_hold_is_not() {
     assert_eq!(decide(true, true, Some(1)), Some(Revocation::Revoked));
     assert_eq!(decide(false, true, None), Some(Revocation::Unknown("отозван сертификат УЦ в цепочке".into())));
     assert_eq!(decide(true, false, Some(6)), Some(Revocation::Unknown("приостановлен".into())));
+    assert_eq!(decide(true, false, Some(8)), Some(Revocation::Unknown("приостановлен".into())), "removeFromCRL — не отзыв");
 }
 
 #[test]

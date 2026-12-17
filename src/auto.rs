@@ -55,6 +55,8 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
     // отпечатки при переименовании не меняются: набор переносится на перечитанные снимки
     let get = |load: Load, ok: bool, log: &mut dyn FnMut(&str)| get(load, ok, log).map(|w| World { revoked: rev.clone(), ..w });
     if s.auto_delete {
+        // проверка отзыва могла идти до 10 минут: удаляем по свежему снимку
+        let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
         if w.incomplete.is_empty() {
             ok &= apply(&w, plan_delete_expired(&w, log), "delete", eff, log);
         } else {

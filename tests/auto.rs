@@ -273,3 +273,23 @@ fn daily_deletes_before_rename_and_install() {
     assert!(pos("delete:") < pos("rename:") && pos("rename:") < pos("install:"), "{log:#?}");
     assert_eq!(z.len(), 3, "{z:?}");
 }
+
+#[test]
+fn daily_rereads_world_after_revocation_check_before_delete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "exp.000", "exp", EXPIRED);
+    // за время проверки отзыва к папке привязали продлённый сертификат: папку удалять нельзя
+    let mut renewed = scan(r).unwrap()[0].cert.clone().unwrap();
+    renewed.thumbprint = [7; 20];
+    renewed.not_after = VALID;
+    renewed.key_not_after = None;
+    let link = StoredCert { cert: renewed, prov: Some(ProvInfo { container: format!(r"{VOL}\exp.000\0001"), prov_name: "P".into(), prov_type: 80, key_spec: 1 }) };
+    let mut n = 0;
+    let mut load = || { n += 1; Ok(world(r, if n == 1 { vec![] } else { vec![link.clone()] }, Some(VOL))) };
+    let mut log = vec![];
+    let rc = run_daily_with(&settings(true), &mut load, &mut fake(r), &mut |l| log.push(l.to_string()), &mut |_| false, &mut || false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(r.join("exp.000").is_dir(), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("exp.000") && l.contains("действующий сертификат")), "{log:#?}");
+}

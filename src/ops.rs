@@ -75,6 +75,12 @@ impl World {
     /// Удаляется: истёк или отзыв подтверждён (`revoked`).
     fn dead(&self, c: &CertInfo) -> bool { c.expires() < self.now || self.revoked.contains(&c.thumbprint) }
 
+    /// Ссылку этого сертификата Relink переведёт: тот же отпечаток и привязка к старому контейнеру.
+    pub fn relinked(&self, s: &StoredCert, thumb: &[u8; 20], old_fqcn: &str) -> bool {
+        s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| p.container.eq_ignore_ascii_case(old_fqcn)
+            || self.by_name(old_fqcn).is_ok_and(|c| self.links_to(&p.container, c)))
+    }
+
     /// Привязка ведёт на токен, флешку, HDIMAGE или ещё куда-то не на K и не в реестр.
     pub fn foreign(&self, container: &str) -> bool { matches!(self.target(container), Target::Foreign) }
 

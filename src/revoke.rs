@@ -41,11 +41,12 @@ impl Drop for Guard {
 fn unk(s: &str) -> Revocation { Revocation::Unknown(s.into()) }
 
 /// Отзыв по отметкам цепочки: отозван только сам сертификат (`leaf_revoked`); отозванный УЦ выше и
-/// приостановка (certificateHold, причина 6) — «не проверен», такое не удаляется. Причина не прочитана — отозван.
+/// приостановка (certificateHold, причина 6; removeFromCRL, 8) — «не проверен», такое не удаляется. Причина не прочитана — отозван.
 /// None — отзыва нет, решают остальные отметки.
 pub fn decide(leaf_revoked: bool, chain_revoked: bool, reason: Option<u32>) -> Option<Revocation> {
     match (leaf_revoked, reason) {
-        (true, Some(6)) => Some(unk("приостановлен")),
+        // 6 — certificateHold, 8 — removeFromCRL (приостановка снята): не отзыв
+        (true, Some(6 | 8)) => Some(unk("приостановлен")),
         (true, _) => Some(Revocation::Revoked),
         (false, _) if chain_revoked => Some(unk("отозван сертификат УЦ в цепочке")),
         _ => None,
