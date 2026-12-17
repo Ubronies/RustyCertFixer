@@ -181,7 +181,7 @@ fn verify(path: &Path, added: &HashMap<String, Vec<u8>>) -> io::Result<()> {
 /// `reg.exe export "<key>" out /y`; код возврата не 0 — Err с текстом stderr.
 pub fn export_reg(key: &str, out: &Path) -> io::Result<()> {
     let mut c = std::process::Command::new(
-        Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\reg.exe"),
+        crate::winsys::system_dir().join("reg.exe"),
     );
     c.arg("export").arg(key).arg(out).arg("/y");
     #[cfg(windows)]

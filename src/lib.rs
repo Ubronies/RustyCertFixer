@@ -4,3 +4,6 @@ pub mod naming;
 pub mod status;
 pub mod winsys;
 pub mod backup;
+pub mod profiles;
+pub mod store;
+pub mod cpreg;

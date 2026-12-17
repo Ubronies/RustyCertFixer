@@ -1,0 +1,169 @@
+//! Хранилище «Личное» (My): куст пользователя или локальный компьютер.
+use crate::cert::{CertInfo, KeyAlg, parse_der};
+use crate::winsys::{Key, from_wide, reg_create, reg_open, wide};
+use std::ffi::c_void;
+use windows_sys::Win32::Security::Cryptography::*;
+use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, KEY_WRITE};
+
+pub struct ProvInfo {
+    pub container: String,
+    pub prov_name: String,
+    pub prov_type: u32,
+    pub key_spec: u32,
+}
+
+pub struct StoredCert {
+    pub cert: CertInfo,
+    pub prov: Option<ProvInfo>,
+}
+
+pub enum StoreLoc {
+    UserHive(HKEY),
+    LocalMachine,
+}
+
+const MY_KEY: &str = r"Software\Microsoft\SystemCertificates\My";
+
+/// Открытое хранилище; закрывается при Drop (до закрытия раздела реестра).
+struct Store {
+    h: HCERTSTORE,
+    _key: Option<Key>,
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        // SAFETY: хранилище открыто нами и закрывается один раз
+        unsafe { CertCloseStore(self.h, 0); }
+    }
+}
+
+/// `None` — хранилища нет и `create` не просили (для чтения это «пусто»).
+fn open(loc: &StoreLoc, create: bool) -> Result<Option<Store>, String> {
+    match loc {
+        StoreLoc::UserHive(root) => {
+            let key = if create { reg_create(*root, MY_KEY, KEY_READ | KEY_WRITE) } else { reg_open(*root, MY_KEY, KEY_READ | KEY_WRITE) };
+            let key = match key {
+                Ok(k) => k,
+                Err(2) if !create => return Ok(None), // ERROR_FILE_NOT_FOUND
+                Err(e) => return Err(format!("раздел «Личное» не открыт (код {e})")),
+            };
+            // SAFETY: pvPara — открытый HKEY, живёт дольше хранилища (поле _key)
+            let h = unsafe { CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, key.0 as *const c_void) };
+            if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
+            Ok(Some(Store { h, _key: Some(key) }))
+        }
+        StoreLoc::LocalMachine => {
+            let name = wide("My");
+            // SAFETY: имя с нулём
+            let h = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, name.as_ptr() as *const c_void) };
+            if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
+            Ok(Some(Store { h, _key: None }))
+        }
+    }
+}
+
+fn prov_of(ctx: *const CERT_CONTEXT) -> Option<ProvInfo> {
+    let mut len = 0u32;
+    // SAFETY: первый вызов узнаёт размер
+    if unsafe { CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, std::ptr::null_mut(), &mut len) } == 0 { return None; }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)]; // u64 — выравнивание под структуру
+    // SAFETY: буфер не меньше len байт
+    if unsafe { CertGetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, buf.as_mut_ptr() as *mut c_void, &mut len) } == 0 { return None; }
+    // SAFETY: система записала структуру, указатели внутри ведут в тот же буфер
+    unsafe {
+        let p = &*(buf.as_ptr() as *const CRYPT_KEY_PROV_INFO);
+        Some(ProvInfo { container: from_wide(p.pwszContainerName), prov_name: from_wide(p.pwszProvName), prov_type: p.dwProvType, key_spec: p.dwKeySpec })
+    }
+}
+
+pub fn list(loc: &StoreLoc) -> Result<Vec<StoredCert>, String> {
+    let Some(st) = open(loc, false)? else { return Ok(vec![]) };
+    let mut out = vec![];
+    let mut ctx: *const CERT_CONTEXT = std::ptr::null();
+    loop {
+        // SAFETY: предыдущий контекст функция освобождает сама
+        ctx = unsafe { CertEnumCertificatesInStore(st.h, ctx) };
+        if ctx.is_null() { break; }
+        // SAFETY: контекст валиден до следующего вызова
+        let der = unsafe { std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize) };
+        if let Ok(cert) = parse_der(der) {
+            out.push(StoredCert { cert, prov: prov_of(ctx) });
+        }
+    }
+    Ok(out)
+}
+
+/// Добавить сертификат с привязкой к ключу; существующий с тем же отпечатком заменяется.
+pub fn add(loc: &StoreLoc, der: &[u8], prov: &ProvInfo) -> Result<(), String> {
+    let st = open(loc, true)?.unwrap();
+    let (cont, name) = (wide(&prov.container), wide(&prov.prov_name));
+    let info = CRYPT_KEY_PROV_INFO {
+        pwszContainerName: cont.as_ptr() as *mut u16,
+        pwszProvName: name.as_ptr() as *mut u16,
+        dwProvType: prov.prov_type,
+        dwFlags: 0,
+        cProvParam: 0,
+        rgProvParam: std::ptr::null_mut(),
+        dwKeySpec: prov.key_spec,
+    };
+    let mut ctx: *mut CERT_CONTEXT = std::ptr::null_mut();
+    // SAFETY: der — валидный срез, ctx — выходной параметр
+    if unsafe { CertAddEncodedCertificateToStore(st.h, X509_ASN_ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_REPLACE_EXISTING, &mut ctx) } == 0 {
+        return Err(format!("добавление сертификата: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: info и обе строки живут до конца вызова; Set копирует данные
+    let ok = unsafe { CertSetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &info as *const _ as *const c_void) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: контекст получен от Add
+    unsafe { CertFreeCertificateContext(ctx); }
+    if ok == 0 { return Err(format!("привязка ключа: {err}")); }
+    Ok(())
+}
+
+/// Удалить сертификат по отпечатку; отсутствие — не ошибка.
+pub fn remove(loc: &StoreLoc, thumb: &[u8; 20]) -> Result<(), String> {
+    let Some(st) = open(loc, false)? else { return Ok(()) };
+    let blob = CRYPT_INTEGER_BLOB { cbData: 20, pbData: thumb.as_ptr() as *mut u8 };
+    loop {
+        // SAFETY: blob живёт до конца вызова
+        let ctx = unsafe { CertFindCertificateInStore(st.h, X509_ASN_ENCODING, 0, CERT_FIND_SHA1_HASH, &blob as *const _ as *const c_void, std::ptr::null()) };
+        if ctx.is_null() { return Ok(()); }
+        // SAFETY: Delete освобождает контекст при любом исходе
+        if unsafe { CertDeleteCertificateFromStore(ctx) } == 0 {
+            return Err(format!("удаление сертификата: {}", std::io::Error::last_os_error()));
+        }
+    }
+}
+
+/// Уникальное имя контейнера (`FAT12\<том>_<метка>\<папка>\<NNNN>`), как КриптоПро пишет в привязку.
+pub fn unique_name(fqcn: &str, prov_type: u32) -> Result<String, String> {
+    let mut prov: usize = 0;
+    // SAFETY: имя с нулём; провайдер по умолчанию для типа; CRYPT_SILENT — без окон, контейнер только открывается
+    if unsafe { CryptAcquireContextW(&mut prov, wide(fqcn).as_ptr(), std::ptr::null(), prov_type, CRYPT_SILENT) } == 0 {
+        return Err(format!("CryptAcquireContext: {}", std::io::Error::last_os_error()));
+    }
+    let mut buf = [0u8; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: буфер и длина согласованы
+    let ok = unsafe { CryptGetProvParam(prov, PP_UNIQUE_CONTAINER, buf.as_mut_ptr(), &mut len, 0) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: провайдер получен выше
+    unsafe { CryptReleaseContext(prov, 0); }
+    if ok == 0 { return Err(format!("PP_UNIQUE_CONTAINER: {err}")); }
+    Ok(String::from_utf8_lossy(&buf[..len as usize]).trim_end_matches('\0').to_string())
+}
+
+/// Привязка по алгоритму ключа сертификата; dwFlags=0 — см. report (0x40 у пробы — следствие -silent).
+pub fn prov_for(c: &CertInfo, unique: &str) -> ProvInfo {
+    let (prov_name, prov_type) = match c.key_alg {
+        KeyAlg::Gost2012_512 => ("Crypto-Pro GOST R 34.10-2012 Strong Cryptographic Service Provider", 81),
+        KeyAlg::Gost2001 => ("Crypto-Pro GOST R 34.10-2001 Cryptographic Service Provider", 75),
+        _ => ("Crypto-Pro GOST R 34.10-2012 Cryptographic Service Provider", 80),
+    };
+    ProvInfo { container: unique.to_string(), prov_name: prov_name.to_string(), prov_type, key_spec: 1 }
+}
+
+/// Привязка указывает на этот контейнер (дружественное или уникальное имя, без учёта регистра).
+pub fn same_container(prov_container: &str, fqcn: &str, unique: &str) -> bool {
+    let p = prov_container.to_lowercase();
+    p == fqcn.to_lowercase() || p == unique.to_lowercase()
+}
