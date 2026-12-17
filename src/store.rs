@@ -3,6 +3,7 @@ use crate::cert::{CertInfo, KeyAlg, parse_der};
 use crate::winsys::{Key, from_wide, reg_create, reg_open, wide};
 use std::ffi::c_void;
 use windows_sys::Win32::Security::Cryptography::*;
+use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, KEY_WRITE};
 
 pub struct ProvInfo {
@@ -115,7 +116,7 @@ pub fn add(loc: &StoreLoc, der: &[u8], prov: &ProvInfo) -> Result<(), String> {
     let err = std::io::Error::last_os_error();
     // SAFETY: контекст получен от Add
     unsafe { CertFreeCertificateContext(ctx); }
-    if ok == 0 { return Err(format!("привязка ключа: {err}")); }
+    if ok == 0 { return Err(format!("сертификат добавлен без привязки ключа: {err}")); }
     Ok(())
 }
 
@@ -149,7 +150,20 @@ pub fn unique_name(fqcn: &str, prov_type: u32) -> Result<String, String> {
     // SAFETY: провайдер получен выше
     unsafe { CryptReleaseContext(prov, 0); }
     if ok == 0 { return Err(format!("PP_UNIQUE_CONTAINER: {err}")); }
-    Ok(String::from_utf8_lossy(&buf[..len as usize]).trim_end_matches('\0').to_string())
+    Ok(decode_ansi(&buf[..len as usize]).trim_end_matches('\0').to_string())
+}
+
+/// Текст в ANSI-кодировке системы (CP_ACP), как отдаёт PP_UNIQUE_CONTAINER.
+pub fn decode_ansi(b: &[u8]) -> String {
+    if b.is_empty() { return String::new(); }
+    // SAFETY: первый вызов узнаёт длину, второй пишет в буфер этой длины
+    unsafe {
+        let n = MultiByteToWideChar(CP_ACP, 0, b.as_ptr(), b.len() as i32, std::ptr::null_mut(), 0);
+        if n <= 0 { return String::from_utf8_lossy(b).into_owned(); }
+        let mut w = vec![0u16; n as usize];
+        MultiByteToWideChar(CP_ACP, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+        String::from_utf16_lossy(&w)
+    }
 }
 
 /// Привязка по алгоритму ключа сертификата; dwFlags=0 — см. report (0x40 у пробы — следствие -silent).

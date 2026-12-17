@@ -33,7 +33,7 @@ pub fn list() -> Vec<Profile> {
     };
     reg_subkeys(root.0)
         .into_iter()
-        .filter(|s| s.starts_with("S-1-5-21-"))
+        .filter(|s| s.starts_with("S-1-5-21-") && !s.contains('.')) // *.bak — остатки сломанных профилей
         .filter_map(|sid| {
             let k = reg_open(root.0, &sid, KEY_READ).ok()?;
             let path = PathBuf::from(expand(&reg_get_string(k.0, "ProfileImagePath")?));
@@ -53,6 +53,9 @@ fn enable_privileges() {
         let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
         // SAFETY: tp — корректная структура на одну привилегию
         unsafe { AdjustTokenPrivileges(tok, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut()); }
+        if std::io::Error::last_os_error().raw_os_error() == Some(1300) {
+            eprintln!("привилегия {name} не назначена токену"); // ERROR_NOT_ALL_ASSIGNED
+        }
     }
     // SAFETY: токен открыт выше
     unsafe { CloseHandle(tok); }
@@ -66,9 +69,28 @@ struct Loaded {
 impl Drop for Loaded {
     fn drop(&mut self) {
         self.key.take(); // сначала закрыть дескриптор, иначе выгрузка не пройдёт
-        // SAFETY: имя загруженного нами куста; ошибка выгрузки не лечится, потому не проверяется
-        unsafe { RegUnLoadKeyW(HKEY_USERS, wide(&self.name).as_ptr()); }
+        if let Err(rc) = unload(&self.name) {
+            eprintln!("куст {} не выгружен (код {rc})", self.name);
+        }
     }
+}
+
+/// Выгрузка с повторами: дескрипторы закрываются не мгновенно.
+fn unload(name: &str) -> Result<(), u32> {
+    let mut rc = 0;
+    for i in 0..5 {
+        // SAFETY: имя с нулём
+        rc = unsafe { RegUnLoadKeyW(HKEY_USERS, wide(name).as_ptr()) };
+        if rc == 0 { return Ok(()); }
+        if i < 4 { std::thread::sleep(std::time::Duration::from_millis(200)); }
+    }
+    Err(rc)
+}
+
+/// Выгрузить все `HKU\RCF_*`, оставшиеся после сбоя; возвращает имена, которые выгрузить не удалось.
+pub fn sweep_leftovers() -> Vec<String> {
+    enable_privileges();
+    reg_subkeys(HKEY_USERS).into_iter().filter(|n| n.starts_with("RCF_")).filter(|n| unload(n).is_err()).collect()
 }
 
 /// Выполнить `f` с кустом пользователя: уже загруженный `HKU\<SID>` или временно загруженный NTUSER.DAT.
@@ -80,6 +102,9 @@ pub fn with_hive<T>(p: &Profile, f: impl FnOnce(HKEY, &str) -> T) -> Result<T, S
     enable_privileges();
     let name = format!("RCF_{}", p.sid);
     let dat = p.path.join("NTUSER.DAT");
+    // остаток от прежнего сбоя; «не найден» — норма
+    // SAFETY: имя с нулём
+    unsafe { RegUnLoadKeyW(HKEY_USERS, wide(&name).as_ptr()); }
     // SAFETY: обе строки с нулём
     let rc = unsafe { RegLoadKeyW(HKEY_USERS, wide(&name).as_ptr(), wide(&dat.to_string_lossy()).as_ptr()) };
     if rc != 0 {

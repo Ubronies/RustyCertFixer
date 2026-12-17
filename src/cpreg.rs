@@ -39,9 +39,20 @@ pub fn list() -> Vec<RegContainer> {
     out
 }
 
+/// Путь ровно одного контейнера: `<база>\Keys\<имя>` или `<база>\Users\<SID>\Keys\<имя>`.
+pub fn container_path_ok(key_path: &str) -> bool {
+    let Some(rest) = key_path.strip_prefix(r"HKLM\") else { return false };
+    BASES.iter().any(|b| {
+        let Some(r) = rest.strip_prefix(b).and_then(|r| r.strip_prefix('\\')) else { return false };
+        let seg: Vec<&str> = r.split('\\').collect();
+        seg.iter().all(|s| !s.is_empty()) && matches!(seg.as_slice(), ["Keys", _] | ["Users", _, "Keys", _])
+    })
+}
+
 /// Удалить раздел контейнера со всем содержимым.
 pub fn remove(c: &RegContainer) -> Result<(), String> {
-    let sub = c.key_path.strip_prefix(r"HKLM\").filter(|s| s.contains(r"\Crypto Pro\Settings\")).ok_or_else(|| format!("чужой путь: {}", c.key_path))?;
+    if !container_path_ok(&c.key_path) { return Err(format!("чужой путь: {}", c.key_path)); }
+    let sub = &c.key_path[r"HKLM\".len()..];
     // SAFETY: строка с нулём, путь проверен выше
     let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr()) };
     if rc == 0 { Ok(()) } else { Err(format!("не удалить {} (код {rc})", c.key_path)) }
