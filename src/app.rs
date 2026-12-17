@@ -28,10 +28,17 @@ fn lock() -> Result<rcf::auto::AutoLock, String> {
     })
 }
 
+/// Идёт обновление при старте: окно не закрывается, пока exe меняется.
+static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Обновление при старте окна: под мьютексом авторежима, занят — молча пропускаем.
 fn spawn_update(ui: &MainWindow) {
+    UPDATING.store(true, std::sync::atomic::Ordering::SeqCst);
     let weak = ui.as_weak();
     std::thread::spawn(move || {
+        struct Done;
+        impl Drop for Done { fn drop(&mut self) { UPDATING.store(false, std::sync::atomic::Ordering::SeqCst); } }
+        let _done = Done;
         let Ok(_lock) = rcf::auto::auto_lock(0) else { return };
         match rcf::update::check_and_apply() {
             Ok(Some(v)) => {
@@ -603,7 +610,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
     ui.window().on_close_requested(move || {
         let ui = weak.unwrap();
         // чтение и проверки можно бросить; меняющую работу — нет
-        if with(|s| s.mutating) {
+        if with(|s| s.mutating) || UPDATING.load(std::sync::atomic::Ordering::SeqCst) {
             show(&ui, "Дождитесь окончания операции: она меняет ключи", true);
             slint::CloseRequestResponse::KeepWindowShown
         } else {

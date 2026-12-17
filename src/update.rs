@@ -36,13 +36,18 @@ pub fn is_newer(release: &str, current: &str) -> bool {
 /// Ссылка на файл релиза нашего репозитория (чужие хосты не качаем).
 pub fn url_allowed(url: &str) -> bool { url.starts_with(&format!("https://github.com/{REPO}/releases/download/")) }
 
+/// Ровно «v<число>.<число>.<число>»: метки с суффиксом и короткие не выпуски.
+pub fn is_release_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else { return false };
+    let parts: Vec<&str> = rest.split('.').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u32>().is_ok())
+}
+
 /// Ответ `releases/latest` → версия и ссылки на `rcf.exe` и `rcf.exe.sig` (только наши).
 pub fn parse_release(json: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = v.get("tag_name")?.as_str()?;
-    // только «v0.2.0»: метки с «-» и «+» не выпуски
-    if tag.contains(['-', '+']) { return None; }
-    parse_version(tag)?;
+    if !is_release_tag(tag) { return None; }
     let urls: Vec<&str> = v.get("assets")?.as_array()?.iter()
         .filter_map(|a| a.get("browser_download_url")?.as_str())
         .filter(|u| url_allowed(u))
@@ -71,20 +76,65 @@ pub fn verify_with(key: &[u8; 32], exe: &[u8], sig: &[u8], version: &str) -> Res
 
 const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /// Запись, дозапись, удаление в папке, смена прав и владельца, GENERIC_WRITE/ALL.
-const WRITE_BITS: u32 = 0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+const WRITE_BITS: u32 = 0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000 | 0x200_0000; // + MAXIMUM_ALLOWED
 
-/// Чистое решение по владельцу и разрешающим ACE (SID строкой, маска доступа).
-pub fn dir_verdict(owner: &str, allow: &[(String, u32)]) -> Result<(), String> {
+/// Чистое решение по владельцу и ACE (тип, SID строкой, маска). Запрещающие (1, 10) пропускаем;
+/// любой другой тип, кроме обычного разрешающего (0), — небезопасно (закрыто по умолчанию).
+pub fn dir_verdict(owner: &str, aces: &[(u8, String, u32)]) -> Result<(), String> {
     let ok = |sid: &str| matches!(sid, "S-1-5-32-544" | "S-1-5-18" | "S-1-3-0") || sid == TRUSTED_INSTALLER;
-    if !ok(owner) || owner == "S-1-3-0" { return Err(format!("владелец папки {owner}, не Администраторы")); }
-    match allow.iter().find(|(sid, m)| m & WRITE_BITS != 0 && !ok(sid)) {
-        Some((sid, _)) => Err(format!("{sid} может писать в папку")),
-        None => Ok(()),
+    if !ok(owner) || owner == "S-1-3-0" { return Err(format!("владелец {owner}, не Администраторы")); }
+    for (ty, sid, mask) in aces {
+        match ty {
+            1 | 10 => {}
+            0 if mask & WRITE_BITS == 0 || ok(sid) => {}
+            0 => return Err(format!("{sid} может писать")),
+            t => return Err(format!("ACE неизвестного типа {t}")),
+        }
     }
+    Ok(())
 }
 
-/// Папка программы недоступна на запись обычным пользователям: иначе подмена exe выполнится от SYSTEM.
-pub fn exe_dir_safe(dir: &Path) -> Result<(), String> {
+/// `path` лежит внутри `root` (по компонентам, без учёта регистра; «..» — нет).
+pub fn under_root(path: &Path, root: &Path) -> bool {
+    use std::path::Component;
+    if path.components().chain(root.components()).any(|c| c == Component::ParentDir) { return false; }
+    let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    let (p, r) = (lower(path), lower(root));
+    !r.is_empty() && p.len() > r.len() && p[..r.len()] == r[..]
+}
+
+fn program_files() -> Result<PathBuf, String> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
+    let s = unsafe {
+        let ok = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) == 0;
+        let s = if ok { crate::winsys::from_wide(p) } else { String::new() };
+        CoTaskMemFree(p as *const _);
+        s
+    };
+    if s.is_empty() { return Err("Program Files не определена".into()); }
+    std::fs::canonicalize(s).map_err(|e| format!("Program Files: {e}"))
+}
+
+const MOVE_HINT: &str = "Перенесите RCF в C:\\Program Files\\RCF (папка и файл — только для администраторов)";
+
+/// Настоящий путь exe (после canonicalize), если он в Program Files и папка с файлом доступны на запись только администраторам.
+pub fn trusted_exe() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().and_then(std::fs::canonicalize).map_err(|e| format!("путь к программе не определён: {e}"))?;
+    let check = || -> Result<(), String> {
+        let root = program_files()?;
+        if !under_root(&exe, &root) { return Err(format!("{} вне {}", exe.display(), root.display())); }
+        acl_safe(exe.parent().ok_or("у exe нет папки")?)?;
+        acl_safe(&exe)
+    };
+    check().map_err(|e| format!("{MOVE_HINT}: {e}"))?;
+    Ok(exe)
+}
+
+/// Папка или файл недоступны на запись обычным пользователям: иначе подмена exe выполнится от SYSTEM.
+pub fn acl_safe(dir: &Path) -> Result<(), String> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, OWNER_SECURITY_INFORMATION};
@@ -108,16 +158,16 @@ pub fn exe_dir_safe(dir: &Path) -> Result<(), String> {
     let r = (|| {
         let owner = sid_str(owner).ok_or("владелец папки не разобран")?;
         if dacl.is_null() { return Err("у папки нет списка доступа (все могут писать)".to_string()); }
-        let mut allow = Vec::new();
+        let mut allow: Vec<(u8, String, u32)> = Vec::new();
         // SAFETY: dacl — ACL внутри sd; индексы в пределах AceCount
         unsafe {
             for i in 0..(*(dacl as *const ACL)).AceCount as u32 {
                 let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
                 if GetAce(dacl, i, &mut ace) == 0 { return Err("список доступа не прочитан".to_string()); }
                 let a = ace as *const ACCESS_ALLOWED_ACE;
-                if (*a).Header.AceType != 0 { continue; } // только разрешающие
+                let ty = (*a).Header.AceType;
                 let sid = sid_str((&(*a).SidStart as *const u32).cast_mut().cast()).ok_or("SID не разобран")?;
-                allow.push((sid, (*a).Mask));
+                allow.push((ty, sid, (*a).Mask));
             }
         }
         dir_verdict(&owner, &allow)
@@ -128,7 +178,7 @@ pub fn exe_dir_safe(dir: &Path) -> Result<(), String> {
 }
 
 /// GET по https через WinHTTP (прокси системы, редиректы сам). Тело не больше `max` байт.
-fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
+fn https_get(url: &str, max: usize, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url.strip_prefix("https://").ok_or("только https")?;
     let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
@@ -136,7 +186,6 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let (agent, host_w, path_w, get) = (w("RCF"), w(host), w(&path), w("GET"));
     let hdr = w("Accept: application/vnd.github+json\r\n");
     let api = host == "api.github.com";
-    let started = std::time::Instant::now();
     struct H(*mut core::ffi::c_void);
     // SAFETY: хэндл WinHTTP закрывается один раз
     impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCloseHandle(self.0) }; } } }
@@ -145,7 +194,7 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
     unsafe {
         let s = H(WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0));
         if s.0.is_null() { return Err(err("WinHTTP")); }
-        WinHttpSetTimeouts(s.0, 0, 15_000, 30_000, 30_000);
+        WinHttpSetTimeouts(s.0, 30_000, 15_000, 30_000, 30_000);
         let c = H(WinHttpConnect(s.0, host_w.as_ptr(), 443, 0));
         if c.0.is_null() { return Err(err("соединение")); }
         let r = H(WinHttpOpenRequest(c.0, get.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
@@ -164,7 +213,7 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
             if WinHttpReadData(r.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 { return Err(err("обрыв загрузки")); }
             if n == 0 { break; }
             body.extend_from_slice(&buf[..n as usize]);
-            if started.elapsed() > TOTAL_BUDGET { return Err("загрузка длится дольше 5 минут".into()); }
+            if std::time::Instant::now() > deadline { return Err("загрузка длится дольше 5 минут".into()); }
             if body.len() > max { return Err("файл больше допустимого размера".into()); }
         }
         Ok(body)
@@ -205,12 +254,10 @@ pub fn cleanup(exe: &Path) { let _ = std::fs::remove_file(old_path(exe)); }
 
 /// Ok(Some(версия)) — установлена новая версия, заработает со следующего запуска.
 pub fn check_and_apply() -> Result<Option<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = trusted_exe()?;
     cleanup(&exe);
-    if let Some(dir) = exe.parent() {
-        exe_dir_safe(dir).map_err(|e| format!("Перенесите RCF в C:\\Program Files\\RCF — из этой папки обновление небезопасно ({e})"))?;
-    }
-    let body = match https_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), 1024 * 1024) {
+    let deadline = std::time::Instant::now() + TOTAL_BUDGET;
+    let body = match https_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), 1024 * 1024, deadline) {
         Ok(b) => b,
         Err(e) if e == NOT_FOUND => return Ok(None),
         Err(e) => return Err(e),
@@ -220,8 +267,8 @@ pub fn check_and_apply() -> Result<Option<String>, String> {
     let (Some(exe_url), Some(sig_url)) = (r.exe_url, r.sig_url) else {
         return Err(format!("в выпуске {} нет rcf.exe и rcf.exe.sig, не ставлю", r.version));
     };
-    let bytes = https_get(&exe_url, MAX_BYTES)?;
-    let sig = https_get(&sig_url, 1024)?;
+    let bytes = https_get(&exe_url, MAX_BYTES, deadline)?;
+    let sig = https_get(&sig_url, 1024, deadline)?;
     verify_sig(&bytes, &sig, &r.version)?;
     swap_in(&exe, &bytes)?;
     Ok(Some(r.version))
@@ -273,27 +320,64 @@ mod tests {
         assert!(verify_with(&pubk(&k), b"exe", &k.sign(b"exe").to_bytes(), "0.1.0").is_err());
     }
 
+    fn ace(t: u8, s: &str, m: u32) -> (u8, String, u32) { (t, s.to_string(), m) }
+
     #[test]
     fn dir_verdict_rules() {
-        let a = |s: &str, m: u32| (s.to_string(), m);
-        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-18", 0x1f01ff), a("S-1-5-32-544", 0x1f01ff), a("S-1-5-32-545", 0x1200a9), a("S-1-3-0", 0x1000_0000)]).is_ok());
-        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-32-545", 0x2)]).is_err());
-        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-1-0", 0x4_0000)]).is_err());
-        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-21-1-2-3-1001", 0x1f01ff)]).is_err());
+        let ba = "S-1-5-32-544";
+        assert!(dir_verdict(ba, &[ace(0, "S-1-5-18", 0x1f01ff), ace(0, ba, 0x1f01ff), ace(0, "S-1-5-32-545", 0x1200a9), ace(0, "S-1-3-0", 0x1000_0000)]).is_ok());
+        assert!(dir_verdict(ba, &[ace(0, "S-1-5-32-545", 0x2)]).is_err());
+        assert!(dir_verdict(ba, &[ace(0, "S-1-1-0", 0x4_0000)]).is_err());
+        assert!(dir_verdict(ba, &[ace(0, "S-1-1-0", 0x200_0000)]).is_err(), "MAXIMUM_ALLOWED");
+        assert!(dir_verdict(ba, &[ace(0, "S-1-5-21-1-2-3-1001", 0x1f01ff)]).is_err());
         assert!(dir_verdict("S-1-5-21-1-2-3-1001", &[]).is_err(), "чужой владелец");
+    }
+
+    #[test]
+    fn dir_verdict_ace_types() {
+        let ba = "S-1-5-32-544";
+        // запрещающие пропускаются, даже с маской записи
+        assert!(dir_verdict(ba, &[ace(1, "S-1-1-0", 0x1f01ff), ace(10, "S-1-1-0", 0x1f01ff)]).is_ok());
+        // ACE других типов (callback, object, ...) — закрыто по умолчанию
+        for t in [2u8, 4, 5, 7, 9, 11] { assert!(dir_verdict(ba, &[ace(t, "S-1-5-18", 0)]).is_err(), "тип {t}"); }
+    }
+
+    #[test]
+    fn file_acl_checked_too() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("x.exe");
+        std::fs::write(&f, b"MZ").unwrap();
+        assert!(acl_safe(&f).is_err());
+    }
+
+    #[test]
+    fn under_root_by_components() {
+        let root = Path::new(r"C:\Program Files");
+        assert!(under_root(Path::new(r"C:\Program Files\RCF\rcf.exe"), root));
+        assert!(under_root(Path::new(r"c:\PROGRAM FILES\rcf\rcf.exe"), root), "регистр");
+        assert!(!under_root(Path::new(r"C:\Program FilesX\RCF\rcf.exe"), root), "префикс не папка");
+        assert!(!under_root(Path::new(r"C:\Program Files\..\Users\u\rcf.exe"), root), "..");
+        assert!(!under_root(root, root));
+        assert!(!under_root(Path::new(r"D:\Program Files\RCF\rcf.exe"), root));
     }
 
     #[test]
     fn user_writable_dir_denied() {
         let d = tempfile::tempdir().unwrap();
-        assert!(exe_dir_safe(d.path()).is_err());
+        assert!(acl_safe(d.path()).is_err());
     }
 
     /// Зависит от ПК: `cargo test -- --ignored program_files_allowed`.
     #[test]
     #[ignore]
     fn program_files_allowed() {
-        exe_dir_safe(Path::new(r"C:\Program Files")).unwrap();
+        acl_safe(Path::new(r"C:\Program Files")).unwrap();
+    }
+
+    #[test]
+    fn release_tag_exact() {
+        for ok in ["v0.1.0", "v10.20.30"] { assert!(is_release_tag(ok), "{ok}"); }
+        for bad in ["0.1.0", "v0.1", "v0.1.0.0", "v0.1.x", "v0.1.0-beta", "v0.1.0+1", "v+1.0.0", "v..", "v1.-1.0", "v 1.0.0", "v99999999999.0.0", ""] { assert!(!is_release_tag(bad), "{bad}"); }
     }
 
     #[test]
