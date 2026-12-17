@@ -10,3 +10,5 @@ pub mod cpreg;
 pub mod revoke;
 pub mod ops;
 pub mod archive;
+pub mod keytest;
+pub mod token;
