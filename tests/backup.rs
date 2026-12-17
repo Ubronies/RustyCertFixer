@@ -89,3 +89,60 @@ fn export_reg_writes_utf16() {
     assert_eq!(&fs::read(&out).unwrap()[..2], &[0xFF, 0xFE]);
     assert!(export_reg(r"HKCU\Нет\Такого\Ключа", &d.path().join("x.reg")).is_err());
 }
+
+fn backup_files(root: &std::path::Path) -> usize {
+    fs::read_dir(root.join("_RCF/backup")).unwrap().count()
+}
+
+#[test]
+fn failed_add_makes_finish_err() {
+    let root = tempfile::tempdir().unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    b.add_bytes("ok.bin", b"x").unwrap();
+    assert!(b.add_dir(&root.path().join("нет"), "x").is_err());
+    assert!(b.finish("m").is_err());
+    assert_eq!(backup_files(root.path()), 0);
+}
+
+#[test]
+fn failed_add_bytes_makes_finish_err() {
+    let root = tempfile::tempdir().unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    b.add_bytes("a", b"1").unwrap();
+    assert!(b.add_bytes("a", b"2").is_err()); // дубль имени
+    assert!(b.finish("m").is_err());
+    assert_eq!(backup_files(root.path()), 0);
+}
+
+#[test]
+fn drop_without_finish_removes_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    b.add_bytes("a", b"1").unwrap();
+    drop(b);
+    assert_eq!(backup_files(root.path()), 0);
+}
+
+#[test]
+fn bad_action_and_names_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    for a in ["", "a/b", "..", "дел", "a b"] {
+        assert!(Backup::begin(root.path(), a, NOW).is_err(), "{a}");
+    }
+    let mut b = Backup::begin(root.path(), "del-1", NOW).unwrap();
+    assert!(b.add_bytes("", b"1").is_err());
+}
+
+#[test]
+fn backslash_normalized_and_empty_dir_kept() {
+    let root = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    fs::create_dir(src.path().join("пустая")).unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    b.add_dir(src.path(), r"keys\k1").unwrap();
+    let p = b.finish("m").unwrap();
+    let z = zip::ZipArchive::new(fs::File::open(p).unwrap()).unwrap();
+    let names: Vec<_> = z.file_names().map(|n| n.unwrap().to_string()).collect();
+    assert!(names.contains(&"keys/k1/".to_string()), "{names:?}");
+    assert!(names.contains(&"keys/k1/пустая/".to_string()), "{names:?}");
+}

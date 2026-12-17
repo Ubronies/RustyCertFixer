@@ -12,9 +12,20 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub struct Backup {
     path: PathBuf,
-    zip: ZipWriter<File>,
+    /// None после finish; незавершённый Backup при Drop удаляет свой файл
+    zip: Option<ZipWriter<File>>,
     /// имя записи -> SHA-1 того, что туда положили (для проверки в finish)
     added: HashMap<String, Vec<u8>>,
+    /// любая ошибка add_* делает копию неполной: finish её не примет
+    failed: bool,
+}
+
+impl Drop for Backup {
+    fn drop(&mut self) {
+        if self.zip.take().is_some() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn opts() -> SimpleFileOptions {
@@ -29,9 +40,24 @@ fn bad(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+fn invalid(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.to_string())
+}
+
+/// `\` превращаем в `/`; пустое имя — Err.
+fn norm(name: &str) -> io::Result<String> {
+    let n = name.replace('\\', "/");
+    let n = n.trim_end_matches('/');
+    if n.is_empty() { Err(invalid("пустое имя записи")) } else { Ok(n.to_string()) }
+}
+
 impl Backup {
     /// Создаёт `root/_RCF/backup/ГГГГ-ММ-ДД_ЧЧММСС_action.zip`; при совпадении имени — `_2`, `_3`…
+    /// `action` — только [A-Za-z0-9-].
     pub fn begin(root: &Path, action: &str, now: OffsetDateTime) -> io::Result<Backup> {
+        if action.is_empty() || !action.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(invalid("action: допустимы только A-Z a-z 0-9 -"));
+        }
         let dir = root.join("_RCF").join("backup");
         fs::create_dir_all(&dir)?;
         let stamp = now
@@ -41,7 +67,7 @@ impl Backup {
             let name = if n == 1 { format!("{stamp}_{action}.zip") } else { format!("{stamp}_{action}_{n}.zip") };
             let path = dir.join(name);
             match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => return Ok(Backup { path, zip: ZipWriter::new(f), added: HashMap::new() }),
+                Ok(f) => return Ok(Backup { path, zip: Some(ZipWriter::new(f)), added: HashMap::new(), failed: false }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -49,31 +75,49 @@ impl Backup {
         unreachable!()
     }
 
-    /// Рекурсивно, ничего не пропуская (в т.ч. `backup (n)` и `*.backup`). Нечитаемый файл — Err.
+    fn track<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
+        self.failed |= r.is_err();
+        r
+    }
+
+    /// Рекурсивно, ничего не пропуская (в т.ч. `backup (n)` и `*.backup`). Нечитаемый файл — Err,
+    /// после чего finish тоже вернёт Err.
     pub fn add_dir(&mut self, dir: &Path, as_name: &str) -> io::Result<()> {
-        let as_name = as_name.trim_end_matches('/');
-        self.zip.add_directory(format!("{as_name}/"), opts())?;
+        let r = self.add_dir_inner(dir, as_name);
+        self.track(r)
+    }
+
+    fn add_dir_inner(&mut self, dir: &Path, as_name: &str) -> io::Result<()> {
+        let as_name = norm(as_name)?;
+        self.zip.as_mut().unwrap().add_directory(format!("{as_name}/"), opts())?;
         for e in fs::read_dir(dir)? {
             let e = e?;
             let name = format!("{as_name}/{}", e.file_name().to_string_lossy());
             if e.file_type()?.is_dir() {
-                self.add_dir(&e.path(), &name)?;
+                self.add_dir_inner(&e.path(), &name)?;
             } else {
-                self.add_bytes(&name, &fs::read(e.path())?)?;
+                self.add_bytes_inner(&name, &fs::read(e.path())?)?;
             }
         }
         Ok(())
     }
 
     pub fn add_bytes(&mut self, as_name: &str, data: &[u8]) -> io::Result<()> {
-        self.zip.start_file(as_name, opts())?;
-        self.zip.write_all(data)?;
-        self.added.insert(as_name.to_string(), sha(data));
+        let r = self.add_bytes_inner(as_name, data);
+        self.track(r)
+    }
+
+    fn add_bytes_inner(&mut self, as_name: &str, data: &[u8]) -> io::Result<()> {
+        let n = norm(as_name)?;
+        let z = self.zip.as_mut().unwrap();
+        z.start_file(&n, opts())?;
+        z.write_all(data)?;
+        self.added.insert(n, sha(data));
         Ok(())
     }
 
     /// Пишет manifest.txt, закрывает файл, перечитывает каждую запись (CRC) и сверяет с добавленным.
-    /// Любая беда — файл удаляется, возвращается Err.
+    /// Любая беда (в т.ч. прежняя ошибка add_*) — файл удаляется, возвращается Err.
     pub fn finish(self, manifest: &str) -> io::Result<PathBuf> {
         self.finish_with_tamper(manifest, |_| {})
     }
@@ -81,12 +125,24 @@ impl Backup {
     /// Только для тестов: `tamper` портит закрытый файл до перечитывания.
     #[doc(hidden)]
     pub fn finish_with_tamper(mut self, manifest: &str, tamper: impl FnOnce(&Path)) -> io::Result<PathBuf> {
-        let r = self.add_bytes("manifest.txt", manifest.as_bytes());
-        let Backup { path, zip, added } = self;
-        let r = r.and_then(|()| Ok(zip.finish().map(drop)?)).and_then(|()| {
-            tamper(&path);
-            verify(&path, &added)
-        });
+        let r = if self.failed {
+            Err(bad("копия неполная: раньше была ошибка добавления".into()))
+        } else {
+            self.add_bytes("manifest.txt", manifest.as_bytes())
+        };
+        // zip взят отсюда: Drop больше не удаляет файл, это делаем сами ниже
+        let zip = self.zip.take().unwrap();
+        let path = self.path.clone();
+        let added = std::mem::take(&mut self.added);
+        let r = r
+            .and_then(|()| {
+                let f = zip.finish()?;
+                f.sync_all() // ключи удаляют сразу после копии
+            })
+            .and_then(|()| {
+                tamper(&path);
+                verify(&path, &added)
+            });
         match r {
             Ok(()) => Ok(path),
             Err(e) => {
@@ -124,7 +180,9 @@ fn verify(path: &Path, added: &HashMap<String, Vec<u8>>) -> io::Result<()> {
 
 /// `reg.exe export "<key>" out /y`; код возврата не 0 — Err с текстом stderr.
 pub fn export_reg(key: &str, out: &Path) -> io::Result<()> {
-    let mut c = std::process::Command::new("reg.exe");
+    let mut c = std::process::Command::new(
+        Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\reg.exe"),
+    );
     c.arg("export").arg(key).arg(out).arg("/y");
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // без окна консоли
