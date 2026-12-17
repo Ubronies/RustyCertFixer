@@ -41,10 +41,14 @@ fn enum_fqcns(prov_type: u32) -> Vec<String> {
     let mut out = vec![];
     let mut flag = CRYPT_FIRST;
     loop {
-        let mut buf = [0u8; 1024];
+        let mut buf = vec![0u8; 4096];
         let mut len = buf.len() as u32;
         // SAFETY: буфер и длина согласованы
-        if unsafe { CryptGetProvParam(prov, PP_ENUMCONTAINERS, buf.as_mut_ptr(), &mut len, flag | CRYPT_FQCN_FLAG) } == 0 { break; }
+        if unsafe { CryptGetProvParam(prov, PP_ENUMCONTAINERS, buf.as_mut_ptr(), &mut len, flag | CRYPT_FQCN_FLAG) } == 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(259) { eprintln!("rcf: перечисление контейнеров (тип {prov_type}): {e}"); } // 259 = ERROR_NO_MORE_ITEMS
+            break;
+        }
         out.push(decode_ansi(&buf[..len as usize]).trim_end_matches('\0').to_string());
         flag = CRYPT_NEXT;
     }
@@ -95,7 +99,20 @@ pub fn find_csptest(dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn program_dirs() -> Vec<PathBuf> {
-    ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|v| std::env::var_os(v)).map(PathBuf::from).collect()
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath};
+    let mut out = vec![];
+    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: id — статический GUID; строку, выданную системой, освобождаем CoTaskMemFree
+        unsafe {
+            if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0 {
+                out.push(PathBuf::from(crate::winsys::from_wide(p)));
+            }
+            CoTaskMemFree(p as *const _);
+        }
+    }
+    out
 }
 
 /// Аргументы csptest; `-silent` нет — КриптоПро сам спросит ПИН и пароль.
@@ -126,16 +143,30 @@ pub fn find_by_name_key(root: &Path, name: &str) -> Option<PathBuf> {
     scan(root).ok()?.into_iter().find(|c| c.name == name).map(|c| c.dir)
 }
 
+/// Единственная папка, которой не было до запуска и у которой `name.key` == `name`.
+pub fn pick_new_folder(before: &HashSet<String>, root: &Path, name: &str) -> Option<PathBuf> {
+    let c: Vec<_> = scan(root).ok()?.into_iter().filter(|c| c.name == name && !before.contains(&c.folder)).collect();
+    if c.len() == 1 { c.into_iter().next().map(|c| c.dir) } else { None }
+}
+
+fn folder_names(root: &Path) -> Result<HashSet<String>, String> {
+    Ok(std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+}
+
+/// Блокирует, пока пользователь вводит ПИН и пароль в окне КриптоПро (таймаута нет): вызывать не из потока интерфейса.
 pub fn copy_to_root(src: &TokenContainer, root: &Path, new_name: &str) -> Result<PathBuf, String> {
     let exe = find_csptest(&program_dirs()).ok_or("csptest.exe не найден — КриптоПро CSP не установлен?")?;
+    if find_by_name_key(root, new_name).is_some() { return Err(format!("контейнер «{new_name}» уже есть на диске")); }
+    let before = folder_names(root)?;
     let dest = reader_fqcn(root, new_name);
     let o = std::process::Command::new(exe).args(keycopy_args(src, &dest)).creation_flags(CREATE_NO_WINDOW)
         .output().map_err(|e| format!("csptest не запущен: {e}"))?;
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     if error_code(&text).is_none_or(|c| c != 0) { return Err(copy_error(&text)); }
-    let dir = find_by_name_key(root, new_name).ok_or("КриптоПро скопировал ключ, но папка не найдена на диске")?;
+    let dir = pick_new_folder(&before, root, new_name).ok_or("КриптоПро скопировал ключ, но новая папка не найдена на диске")?;
     let Some(cert) = src.cert.as_ref() else { return Ok(dir) };
-    let taken: HashSet<String> = std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let mut taken = folder_names(root)?;
+    if let Some(n) = dir.file_name() { taken.remove(&n.to_string_lossy().into_owned()); }
     match folder_name(cert, &taken) {
         Some(f) if dir.file_name().is_some_and(|n| n != f.as_str()) => {
             let to = root.join(&f);
@@ -169,6 +200,22 @@ mod tests {
         std::fs::write(d.join("name.key"), crate::container::encode_name_key("new-one").unwrap()).unwrap();
         assert_eq!(find_by_name_key(t.path(), "new-one"), Some(d));
         assert_eq!(find_by_name_key(t.path(), "other"), None);
+    }
+
+    #[test]
+    fn pick_new_folder_skips_old() {
+        let t = tempfile::tempdir().unwrap();
+        let mk = |f: &str| {
+            let d = t.path().join(f);
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(d.join("name.key"), crate::container::encode_name_key("same").unwrap()).unwrap();
+            d
+        };
+        mk("old.000");
+        let before: HashSet<String> = ["old.000".to_string()].into();
+        assert_eq!(pick_new_folder(&before, t.path(), "same"), None);
+        let n = mk("new.000");
+        assert_eq!(pick_new_folder(&before, t.path(), "same"), Some(n));
     }
 
     #[test]

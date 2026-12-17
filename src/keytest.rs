@@ -16,7 +16,8 @@ const NTE_KEYSET_NOT_DEF: u32 = 0x80090019;
 pub fn map_error(code: u32) -> KeyTest {
     match code {
         NTE_BAD_KEYSET | NTE_KEYSET_NOT_DEF => KeyTest::Failed("контейнер не найден".into()),
-        SCARD_W_WRONG_CHV | NTE_PERM => KeyTest::WrongPin,
+        SCARD_W_WRONG_CHV => KeyTest::WrongPin,
+        NTE_PERM => KeyTest::Failed("доступ запрещён (0x80090010)".into()),
         SCARD_W_CANCELLED_BY_USER | ERROR_CANCELLED => KeyTest::Cancelled,
         c => KeyTest::Failed(format!("{c:#010X}")),
     }
@@ -37,11 +38,11 @@ pub(crate) fn test_key_flags(fqcn: &str, prov_type: u32, flags: u32) -> KeyTest 
     let mut key: usize = 0;
     // SAFETY: prov открыт выше
     let mut ok = unsafe { CryptGetUserKey(prov, AT_KEYEXCHANGE, &mut key) } != 0;
+    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32; // первая ошибка важнее
     if !ok {
         // SAFETY: то же
         ok = unsafe { CryptGetUserKey(prov, AT_SIGNATURE, &mut key) } != 0;
     }
-    let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32;
     // SAFETY: key и prov получены выше; ключ уничтожаем только при успехе
     unsafe {
         if ok { CryptDestroyKey(key); }
@@ -64,7 +65,7 @@ mod tests {
     #[test]
     fn error_mapping() {
         assert_eq!(map_error(0x8010006B), KeyTest::WrongPin);
-        assert_eq!(map_error(0x80090010), KeyTest::WrongPin);
+        assert_eq!(map_error(0x80090010), KeyTest::Failed("доступ запрещён (0x80090010)".into()));
         assert_eq!(map_error(0x8010006E), KeyTest::Cancelled);
         assert_eq!(map_error(1223), KeyTest::Cancelled);
         assert_eq!(map_error(0x80090016), KeyTest::Failed("контейнер не найден".into()));
