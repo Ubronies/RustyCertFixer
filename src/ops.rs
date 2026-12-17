@@ -2,7 +2,7 @@
 //! План строится по снимку `World`; `execute` сначала кладёт всё затрагиваемое в zip и
 //! перед каждым разрушающим шагом ещё раз сверяет его с правилами (не доверяет плану вслепую).
 use crate::backup::Backup;
-use crate::cert::CertInfo;
+use crate::cert::{CertInfo, find_in_header};
 use crate::container::{Container, duplicates, encode_name_key, primary_of, reader_fqcn};
 use crate::cpreg::{RegContainer, container_path_ok};
 use crate::naming::{NAME_MAX, container_name, folder_name};
@@ -37,6 +37,8 @@ pub struct World {
     /// `FAT12\<том>_<метка>` диска `root` (см. `volume_of`). None — привязки в уникальном виде
     /// нельзя отличить от флешки, такие сертификаты не удаляются.
     pub k_volume: Option<String>,
+    /// Профили из `profiles::list()`: для подписей в `describe` (папка профиля вместо SID).
+    pub profiles: Vec<crate::profiles::Profile>,
 }
 
 pub const LOCAL_MACHINE: &str = "LocalMachine";
@@ -98,8 +100,42 @@ impl World {
             || (volume_of(&p).is_some() && parts[2] == c.folder.to_lowercase())
     }
 
-    fn by_name(&self, fqcn: &str) -> Option<&Container> {
-        self.containers.iter().find(|c| !c.name.is_empty() && reader_fqcn(&self.root, &c.name).eq_ignore_ascii_case(fqcn))
+    /// Привязка ведёт на этот контейнер: с известным томом — точно, без него — грубо (`may_link`).
+    fn links_to(&self, prov: &str, c: &Container) -> bool {
+        if self.k_volume.is_some() { self.points_to(&self.target(prov), c) } else { self.may_link(prov, c) }
+    }
+
+    /// Контейнер по дружественному имени; имя, которое носят несколько папок, — ошибка (fqcn неоднозначен).
+    fn by_name(&self, fqcn: &str) -> Result<&Container, String> {
+        let mut it = self.containers.iter().filter(|c| !c.name.is_empty() && reader_fqcn(&self.root, &c.name).eq_ignore_ascii_case(fqcn));
+        match (it.next(), it.next()) {
+            (Some(c), None) => Ok(c),
+            (None, _) => Err(format!("контейнера {fqcn} нет в списке")),
+            _ => Err(format!("имя {fqcn} носят несколько папок — не трогаю")),
+        }
+    }
+
+    /// Подпись хранилища: папка профиля (SID) или «Локальный компьютер».
+    fn loc_name(&self, loc: &str) -> String {
+        if loc == LOCAL_MACHINE { return "Локальный компьютер".into(); }
+        match self.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).and_then(|p| p.path.file_name()) {
+            Some(n) => format!("{} ({loc})", n.to_string_lossy()),
+            None => loc.to_string(),
+        }
+    }
+
+    /// Хранилища, где сертификат (любой или с этим отпечатком) привязан к контейнеру.
+    fn locs_linked(&self, c: &Container, thumb: Option<&[u8; 20]>) -> Vec<String> {
+        self.stores.iter().filter(|(_, cs)| cs.iter().any(|s| {
+            thumb.is_none_or(|t| *t == s.cert.thumbprint) && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c))
+        })).map(|(l, _)| l.clone()).collect()
+    }
+
+    /// В хранилище уже есть этот отпечаток с привязкой к другому считывателю (токен, флешка): не перезаписывать.
+    fn foreign_copy(&self, loc: &str, thumb: &[u8; 20]) -> bool {
+        self.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs).any(|s| {
+            s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| matches!(self.target(&p.container), Target::Foreign))
+        })
     }
 
     fn profile_locs(&self) -> Vec<&str> {
@@ -122,7 +158,7 @@ fn valid_name(n: &str) -> bool {
 }
 
 /// Полные, с сертификатом, не истёкшие; уже правильно названные не трогаем.
-pub fn plan_rename(w: &World) -> Vec<Action> {
+pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let disk: Vec<String> = fs::read_dir(&w.root)
         .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -136,8 +172,10 @@ pub fn plan_rename(w: &World) -> Vec<Action> {
         let folders: HashSet<String> = disk.iter().chain(w.containers.iter().map(|o| &o.folder))
             .filter(|f| **f != c.folder).chain(new_folders.iter()).cloned().collect();
         let name = container_name(ci, &names);
-        // shortcut: все варианты имени папки заняты — молча пропускаем; журнала у плана нет
-        let Some(folder) = folder_name(ci, &folders) else { continue };
+        let Some(folder) = folder_name(ci, &folders) else {
+            log(&format!("{}: все варианты имени папки заняты, не переименовываю", c.folder));
+            continue;
+        };
         if name == c.name && folder == c.folder { continue; }
         assert!(valid_folder(&folder) && valid_name(&name), "naming дал недопустимое имя: {folder} / {name}");
         new_names.push(name.clone());
@@ -162,7 +200,7 @@ pub fn plan_install(w: &World, sid: Option<&str>) -> Vec<Action> {
         let installed = |loc: &str| w.stores.iter().any(|(l, certs)| l == loc && certs.iter().any(|s| {
             s.cert.thumbprint == ci.thumbprint && s.prov.as_ref().is_some_and(|p| w.points_to(&w.target(&p.container), c))
         }));
-        if targets.iter().all(|t| installed(t)) { continue; }
+        if targets.iter().all(|t| installed(t) || w.foreign_copy(t, &ci.thumbprint)) { continue; }
         out.push(Action::Install { profile_sid: sid.map(Into::into), thumb: ci.thumbprint, fqcn: reader_fqcn(&w.root, &c.name) });
     }
     out
@@ -192,7 +230,7 @@ pub fn plan_delete_expired(w: &World) -> Vec<Action> {
             // остаётся копия с тем же отпечатком (её не удаляем) — ссылку переводим на неё, сертификат не трогаем
             let copies: Vec<usize> = (0..w.containers.len()).filter(|&j| {
                 let c = &w.containers[j];
-                !doomed[j] && !c.name.is_empty() && c.cert.as_ref().is_some_and(|x| x.thumbprint == ci.thumbprint)
+                !doomed[j] && !c.cert_from_cer && !c.name.is_empty() && c.cert.as_ref().is_some_and(|x| x.thumbprint == ci.thumbprint)
             }).collect();
             if !copies.is_empty() {
                 if let Some(old) = w.containers.iter().find(|c| w.points_to(&t, c)) {
@@ -215,22 +253,26 @@ pub fn plan_delete_expired(w: &World) -> Vec<Action> {
         .collect()
 }
 
-fn line(a: &Action) -> String {
+fn line(w: &World, a: &Action) -> String {
     match a {
         Action::Rename { dir, new_folder, new_name, old_name } =>
             format!("Переименовать {} → {new_folder}, имя «{old_name}» → «{new_name}», ссылки в хранилищах перевести", dir.display()),
-        Action::Install { profile_sid, thumb, fqcn } =>
-            format!("Установить {} ({fqcn}) в «Личное»: {}", hex(thumb), profile_sid.as_deref().unwrap_or("всем пользователям")),
-        Action::Relink { thumb, old_fqcn, new_fqcn } => format!("Перепривязать {}: {old_fqcn} → {new_fqcn}", hex(thumb)),
+        Action::Install { profile_sid, thumb, fqcn } => format!("Установить {} ({fqcn}) в «Личное»: {}", hex(thumb),
+            profile_sid.as_deref().map_or("всем пользователям, у кого загружается профиль".into(), |s| w.loc_name(s))),
+        Action::Relink { thumb, old_fqcn, new_fqcn } => {
+            let locs = w.by_name(old_fqcn).map(|c| w.locs_linked(c, Some(thumb))).unwrap_or_default();
+            let names: Vec<String> = locs.iter().map(|l| w.loc_name(l)).collect();
+            format!("Перепривязать {}: {old_fqcn} → {new_fqcn}; хранилища: {}", hex(thumb), names.join(", "))
+        }
         Action::DeleteDir { dir } => format!("Удалить папку {}", dir.display()),
-        Action::DeleteStoreCert { loc, thumb } => format!("Удалить сертификат {} из «Личное» {loc}", hex(thumb)),
+        Action::DeleteStoreCert { loc, thumb } => format!("Удалить сертификат {} из «Личное»: {}", hex(thumb), w.loc_name(loc)),
         Action::DeleteRegContainer { key_path } => format!("Удалить контейнер в реестре {key_path}"),
     }
 }
 
 /// По строке на действие: для окна подтверждения и manifest.txt.
-pub fn describe(a: &[Action]) -> String {
-    a.iter().map(line).collect::<Vec<_>>().join("\n")
+pub fn describe(w: &World, a: &[Action]) -> String {
+    a.iter().map(|x| line(w, x)).collect::<Vec<_>>().join("\n")
 }
 
 /// Настоящие хранилища, профили и реестр.
@@ -266,14 +308,16 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
                 if !dirs.contains(&dir) { dirs.push(dir); }
                 if let (Action::Rename { .. }, Some(c)) = (act, w.containers.iter().find(|c| &c.dir == dir)) { locs.extend(linked_locs(c)); }
             }
-            Action::Relink { old_fqcn, .. } => if let Some(c) = w.by_name(old_fqcn) { locs.extend(linked_locs(c)) },
+            Action::Relink { old_fqcn, .. } => if let Ok(c) = w.by_name(old_fqcn) { locs.extend(linked_locs(c)) },
             Action::Install { profile_sid, .. } => match profile_sid {
                 Some(s) => { locs.insert(s.clone()); }
                 None => locs.extend(w.profile_locs().into_iter().map(String::from)),
             },
             Action::DeleteStoreCert { loc, thumb } => {
                 locs.insert(loc.clone());
-                if let Some(s) = w.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs).find(|s| s.cert.thumbprint == *thumb) {
+                // один и тот же сертификат обычно стоит в нескольких хранилищах: в zip — один раз
+                if cers.iter().any(|(t, _)| *t == thumb) {
+                } else if let Some(s) = w.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs).find(|s| s.cert.thumbprint == *thumb) {
                     cers.push((thumb, &s.cert.der));
                 }
             }
@@ -304,7 +348,7 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     for (t, der) in &cers {
         b.add_bytes(&format!("certs/{}.cer", hex(t)), der).map_err(fail)?;
     }
-    let manifest = format!("{}\n\nВ копии:\n{}\n", describe(a), map.join("\n"));
+    let manifest = format!("{}\n\nВ копии:\n{}\n", describe(w, a), map.join("\n"));
     let zip = b.finish(&manifest).map_err(fail)?;
     log(&format!("Копия: {}", zip.display()));
 
@@ -332,8 +376,8 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
             }
         };
         match r {
-            Ok(()) => log(&format!("Готово: {}", line(act))),
-            Err(e) => { errors += 1; log(&format!("Ошибка: {}: {e}", line(act))); }
+            Ok(()) => log(&format!("Готово: {}", line(w, act))),
+            Err(e) => { errors += 1; log(&format!("Ошибка: {}: {e}", line(w, act))); }
         }
     }
     if errors > 0 { Err(format!("{errors} ошибок при выполнении, копия: {}", zip.display())) } else { Ok(zip) }
@@ -352,10 +396,23 @@ fn delete_dir(w: &World, dir: &Path, failed: &HashSet<String>) -> Result<(), Str
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     if !w.deletable(c) { return Err("ключ не истёк (или сертификат не из header.key) — не удаляю".into()); }
     if failed.contains(&reader_fqcn(&w.root, &c.name).to_lowercase()) { return Err("пропущено: прошлый шаг этого контейнера не удался".into()); }
+    // снимок мог устареть: перед удалением сверяем header.key на диске
+    let thumb = c.cert.as_ref().map(|ci| ci.thumbprint);
+    let fresh = fs::read(dir.join("header.key")).ok().and_then(|h| find_in_header(&h));
+    if !fresh.is_some_and(|f| Some(f.thumbprint) == thumb && f.expires() < w.now) {
+        return Err("header.key на диске не тот или ключ не истёк — не удаляю".into());
+    }
     fs::remove_dir_all(dir).map_err(|e| e.to_string())
 }
 
 fn prov_type(ci: &CertInfo) -> u32 { prov_for(ci, "").prov_type }
+
+/// Вернуть папке старое имя и name.key — старое содержимое.
+fn undo(dir: &Path, new_dir: &Path, moved: bool, old_key: Option<&[u8]>) -> Result<(), String> {
+    if let Some(b) = old_key { let _ = fs::write(new_dir.join("name.key"), b); }
+    if moved { fs::rename(new_dir, dir).map_err(|e| format!("папку не вернуть ({e}): она теперь {}", new_dir.display()))?; }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_name: &str, old_name: &str,
@@ -366,9 +423,21 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     let ci = c.cert.as_ref().ok_or("нет сертификата")?;
     let old_fqcn = reader_fqcn(&w.root, old_name);
-    let linked = w.stores.iter().flat_map(|(_, cs)| cs).any(|s| s.prov.as_ref().is_some_and(|p| w.may_link(&p.container, c)));
-    // уникальное имя до переименования: по нему привязки и найдём
-    let old_unique = if linked { Some(eff.unique_name(&old_fqcn, prov_type(ci))?) } else { None };
+    // все ссылки на контейнер: их хранилища должны быть в копии, а КриптоПро должен узнать каждую по уникальному имени
+    let links: Vec<(&str, &StoredCert)> = w.stores.iter().flat_map(|(l, cs)| cs.iter().map(move |s| (l.as_str(), s)))
+        .filter(|(_, s)| s.prov.as_ref().is_some_and(|p| w.links_to(&p.container, c))).collect();
+    if let Some((l, _)) = links.iter().find(|(l, _)| !backed.contains(*l)) {
+        return Err(format!("хранилища {} нет в копии — не переименовываю", w.loc_name(l)));
+    }
+    let old_unique = if links.is_empty() { None } else {
+        let u = eff.unique_name(&old_fqcn, prov_type(ci))?;
+        let hit = |s: &StoredCert| s.prov.as_ref().is_some_and(|p| same_container(&p.container, &old_fqcn, &u));
+        let found = w.stores.iter().flat_map(|(_, cs)| cs).filter(|s| hit(s)).count();
+        if found != links.len() || links.iter().any(|(_, s)| !hit(s)) {
+            return Err(format!("ссылок на контейнер {}, по имени КриптоПро {u} узнаётся {found} — не переименовываю", links.len()));
+        }
+        Some(u)
+    };
     let new_dir = w.root.join(new_folder);
     let moved = new_folder != c.folder;
     if moved {
@@ -376,24 +445,28 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
         fs::rename(dir, &new_dir).map_err(|e| format!("папка не переименована: {e}"))?;
     }
     let nk = new_dir.join("name.key");
-    let old_bytes = fs::read(&nk);
+    let old_bytes = fs::read(&nk).ok();
     if let Err(e) = fs::write(&nk, &key) {
-        if let Ok(b) = &old_bytes { let _ = fs::write(&nk, b); } // если запись успела обрезать файл
-        if moved && let Err(e2) = fs::rename(&new_dir, dir) {
-            return Err(format!("name.key не записан ({e}), и папку не вернуть ({e2}): она теперь {}", new_dir.display()));
-        }
+        undo(dir, &new_dir, moved, old_bytes.as_deref()).map_err(|e2| format!("name.key не записан ({e}), {e2}"))?;
         return Err(format!("name.key не записан ({e}), папке возвращено старое имя"));
     }
     let Some(old_unique) = old_unique else { return Ok(()) };
-    let new_unique = eff.unique_name(&reader_fqcn(&w.root, new_name), prov_type(ci))
-        .map_err(|e| format!("переименовано, но ссылки в хранилищах не обновлены: {e}"))?;
+    let new_unique = match eff.unique_name(&reader_fqcn(&w.root, new_name), prov_type(ci)) {
+        Ok(u) => u,
+        Err(e) => {
+            undo(dir, &new_dir, moved, old_bytes.as_deref()).map_err(|e2| format!("новое имя КриптоПро не открыл ({e}), {e2}"))?;
+            return Err(format!("новое имя КриптоПро не открыл ({e}), переименование отменено"));
+        }
+    };
     relink(w, eff, None, &old_fqcn, &old_unique, &new_unique, backed, log)
 }
 
 fn relink_action(w: &World, eff: &mut dyn Effects, thumb: &[u8; 20], old_fqcn: &str, new_fqcn: &str,
                  backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let t = w.by_name(new_fqcn).and_then(|c| c.cert.as_ref()).filter(|c| c.thumbprint == *thumb).map(prov_type)
-        .ok_or("у новой копии другой сертификат")?;
+    w.by_name(old_fqcn)?;
+    let new = w.by_name(new_fqcn)?;
+    if new.cert_from_cer { return Err("сертификат копии взят из .cer и не сверен с ключом".into()); }
+    let t = new.cert.as_ref().filter(|c| c.thumbprint == *thumb).map(prov_type).ok_or("у новой копии другой сертификат")?;
     let old_unique = eff.unique_name(old_fqcn, t)?;
     let new_unique = eff.unique_name(new_fqcn, t)?;
     relink(w, eff, Some(thumb), old_fqcn, &old_unique, &new_unique, backed, log)
@@ -403,29 +476,38 @@ fn relink_action(w: &World, eff: &mut dyn Effects, thumb: &[u8; 20], old_fqcn: &
 #[allow(clippy::too_many_arguments)]
 fn relink(w: &World, eff: &mut dyn Effects, thumb: Option<&[u8; 20]>, old_fqcn: &str, old_unique: &str, new_unique: &str,
           backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let mut bad = 0;
+    let (mut done, mut bad) = (0, 0);
     for (loc, certs) in &w.stores {
         for s in certs {
             let Some(p) = &s.prov else { continue };
             if thumb.is_some_and(|t| *t != s.cert.thumbprint) || !same_container(&p.container, old_fqcn, old_unique) { continue; }
             let np = ProvInfo { container: new_unique.into(), prov_name: p.prov_name.clone(), prov_type: p.prov_type, key_spec: p.key_spec };
             let r = if backed.contains(loc) { eff.store_add(loc, &s.cert.der, &np) } else { Err("ветки нет в копии".into()) };
-            if let Err(e) = r { bad += 1; log(&format!("Ссылка {} в {loc} не обновлена: {e}", hex(&s.cert.thumbprint))); }
+            match r {
+                Ok(()) => done += 1,
+                Err(e) => { bad += 1; log(&format!("Ссылка {} в {} не обновлена: {e}", hex(&s.cert.thumbprint), w.loc_name(loc))); }
+            }
         }
     }
-    if bad > 0 { Err(format!("{bad} ссылок не обновлено")) } else { Ok(()) }
+    if bad > 0 { Err(format!("{bad} ссылок не обновлено")) }
+    else if done == 0 && thumb.is_some() { Err("ни одной ссылки на старый контейнер не нашлось".into()) }
+    else { Ok(()) }
 }
 
 fn install(w: &World, eff: &mut dyn Effects, sid: Option<&str>, thumb: &[u8; 20], fqcn: &str,
            backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let c = w.by_name(fqcn).ok_or("контейнера нет в списке")?;
+    let c = w.by_name(fqcn)?;
     let ci = c.cert.as_ref().filter(|ci| ci.thumbprint == *thumb).ok_or("у контейнера другой сертификат")?;
     let prov = prov_for(ci, &eff.unique_name(fqcn, prov_type(ci))?);
     let targets = match sid { Some(s) => vec![s], None => w.profile_locs() };
     let mut bad = 0;
     for loc in targets {
+        if w.foreign_copy(loc, thumb) {
+            log(&format!("{}: сертификат уже стоит с ключом на другом носителе — не трогаю", w.loc_name(loc)));
+            continue;
+        }
         let r = if backed.contains(loc) { eff.store_add(loc, &ci.der, &prov) } else { Err("ветки нет в копии".into()) };
-        if let Err(e) = r { bad += 1; log(&format!("{loc}: {e}")); }
+        if let Err(e) = r { bad += 1; log(&format!("{}: {e}", w.loc_name(loc))); }
     }
     if bad > 0 { Err(format!("не установлен в {bad} профилях")) } else { Ok(()) }
 }
