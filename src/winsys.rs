@@ -131,3 +131,18 @@ mod tests {
         assert_eq!(super::wide(""), vec![0]);
     }
 }
+
+/// `<ProgramData>\RCF` через SHGetKnownFolderPath, без доверия переменным окружения.
+pub fn rcf_data_dir() -> PathBuf {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
+    let base = unsafe {
+        let ok = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) == 0;
+        let s = if ok { from_wide(p) } else { String::new() };
+        CoTaskMemFree(p as *const _);
+        s
+    };
+    PathBuf::from(if base.is_empty() { r"C:\ProgramData".into() } else { base }).join("RCF")
+}

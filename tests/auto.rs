@@ -1,0 +1,183 @@
+mod common;
+use common::{Spec, make_cert};
+use rcf::auto::{run_daily_with, run_logon_with};
+use rcf::container::{encode_name_key, reader_fqcn, scan};
+use rcf::naming::container_name;
+use rcf::ops::{Effects, World};
+use rcf::profiles::Profile;
+use rcf::settings::Settings;
+use rcf::store::{ProvInfo, StoredCert};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use time::{OffsetDateTime, macros::datetime};
+
+const NOW: OffsetDateTime = datetime!(2026-12-17 03:00 UTC);
+const VALID: OffsetDateTime = datetime!(2028-03-16 0:00 UTC);
+const EXPIRED: OffsetDateTime = datetime!(2025-01-01 0:00 UTC);
+const VOL: &str = r"FAT12\TESTVOL_X";
+const S1: &str = "S-1-5-21-1-1-1-1001";
+const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
+
+fn mk(root: &Path, folder: &str, name: &str, not_after: OffsetDateTime) {
+    let d = root.join(folder);
+    fs::create_dir_all(&d).unwrap();
+    for f in FILES { fs::write(d.join(f), b"x").unwrap(); }
+    fs::write(d.join("name.key"), encode_name_key(name).unwrap()).unwrap();
+    let mut h = vec![1u8; 10];
+    h.extend(make_cert(Spec { not_after, ..Spec::default() }));
+    fs::write(d.join("header.key"), h).unwrap();
+}
+
+/// Снимок tempdir-«диска K» с одним профилем; `stores` — что уже стоит в его «Личном».
+fn world(root: &Path, stores: Vec<StoredCert>, vol: Option<&str>) -> World {
+    World {
+        root: root.into(),
+        containers: scan(root).unwrap(),
+        stores: vec![(S1.into(), stores), ("LocalMachine".into(), vec![])],
+        reg: vec![],
+        now: NOW,
+        gost_only: false,
+        k_volume: vol.map(Into::into),
+        profiles: vec![Profile { sid: S1.into(), path: root.join("profile") }],
+    }
+}
+
+/// Записывающая подделка: ничего настоящего не трогает.
+struct Fake {
+    root: PathBuf,
+    calls: Vec<String>,
+    fail_add: bool,
+}
+impl Effects for Fake {
+    fn unique_name(&mut self, fqcn: &str, _t: u32) -> Result<String, String> {
+        let name = fqcn.rsplit('\\').next().unwrap();
+        scan(&self.root).unwrap().into_iter().find(|c| c.name == name).map(|c| format!(r"{VOL}\{}\0001", c.folder)).ok_or_else(|| "нет контейнера".into())
+    }
+    fn store_add(&mut self, loc: &str, _der: &[u8], prov: &ProvInfo) -> Result<(), String> {
+        self.calls.push(format!("add {loc} {}", prov.container));
+        if self.fail_add { Err("хранилище занято".into()) } else { Ok(()) }
+    }
+    fn store_remove(&mut self, loc: &str, thumb: &[u8; 20]) -> Result<(), String> {
+        self.calls.push(format!("remove {loc} {:02X}", thumb[0]));
+        Ok(())
+    }
+    fn reg_remove(&mut self, key_path: &str) -> Result<(), String> {
+        self.calls.push(format!("regrm {key_path}"));
+        Ok(())
+    }
+    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String> {
+        fs::write(out, format!("fake {loc_or_key}")).map_err(|e| e.to_string())
+    }
+}
+fn fake(root: &Path) -> Fake { Fake { root: root.into(), calls: vec![], fail_add: false } }
+
+fn zips(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(root.join("_RCF").join("backup")).map(|rd| rd.map(|e| e.unwrap().file_name().into_string().unwrap()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+fn settings(auto_delete: bool) -> Settings { Settings { auto: true, auto_delete, auto_update: false, soon_days: 30 } }
+
+fn daily(root: &Path, s: &Settings, vol: Option<&str>, eff: &mut Fake, revoked: bool) -> (i32, Vec<String>) {
+    let mut log = vec![];
+    let rc = run_daily_with(s, &mut || Ok(world(root, vec![], vol)), eff, &mut |l| log.push(l.to_string()), &mut |_| revoked);
+    (rc, log)
+}
+
+#[test]
+fn daily_keeps_expired_without_auto_delete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "old.000", "oldname", VALID);
+    mk(r, "exp.000", "exp", EXPIRED);
+    let mut f = fake(r);
+    let (rc, log) = daily(r, &settings(false), Some(VOL), &mut f, false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(r.join("exp.000").is_dir());
+    assert!(!r.join("old.000").exists(), "не переименован: {log:#?}");
+    assert!(f.calls.iter().any(|c| c.starts_with(&format!("add {S1}"))), "{:?}", f.calls);
+    assert!(!f.calls.iter().any(|c| c.starts_with("remove") || c.starts_with("regrm")), "{:?}", f.calls);
+    let z = zips(r);
+    assert_eq!(z.len(), 2, "{z:?}");
+    assert!(z[0].contains("_install") || z[1].contains("_install"), "{z:?}");
+    assert!(z.iter().all(|n| !n.contains("delete")), "{z:?}");
+}
+
+#[test]
+fn daily_auto_delete_removes_expired() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "exp.000", "exp", EXPIRED);
+    let (rc, log) = daily(r, &settings(true), Some(VOL), &mut fake(r), false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(!r.join("exp.000").exists(), "{log:#?}");
+    let z = zips(r);
+    assert!(z.len() == 1 && z[0].contains("_delete"), "{z:?}");
+}
+
+#[test]
+fn daily_empty_plans_make_no_zip_and_revoked_are_only_logged() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: VALID, ..Spec::default() });
+    let ci = rcf::cert::parse_der(&der).unwrap();
+    let (name, folder) = (container_name(&ci, &HashSet::new()), rcf::naming::folder_name(&ci, &HashSet::new()).unwrap());
+    mk(r, &folder, &name, VALID);
+    let prov = ProvInfo { container: reader_fqcn(r, &name), prov_name: "P".into(), prov_type: 80, key_spec: 1 };
+    let installed = vec![StoredCert { cert: scan(r).unwrap()[0].cert.clone().unwrap(), prov: Some(prov) }];
+    let mut f = fake(r);
+    let mut log = vec![];
+    let rc = run_daily_with(&settings(true), &mut || Ok(world(r, installed.clone(), Some(VOL))), &mut f,
+        &mut |l| log.push(l.to_string()), &mut |_| true);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(f.calls.is_empty(), "{:?}", f.calls);
+    assert!(!r.join("_RCF").exists(), "{log:#?}");
+    assert!(r.join(&folder).is_dir());
+    assert!(log.iter().any(|l| l.contains("Отозван") && l.contains(&folder)), "{log:#?}");
+}
+
+#[test]
+fn daily_without_volume_skips_install() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "old.000", "oldname", VALID);
+    let mut f = fake(r);
+    let (rc, log) = daily(r, &settings(false), None, &mut f, false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(!f.calls.iter().any(|c| c.starts_with("add")), "{:?}", f.calls);
+    assert!(log.iter().any(|l| l.contains("Установка пропущена")), "{log:#?}");
+    assert!(zips(r).iter().all(|n| !n.contains("install")));
+}
+
+#[test]
+fn daily_without_k_returns_0() {
+    let mut f = Fake { root: PathBuf::from(r"Z:\nope"), calls: vec![], fail_add: false };
+    let mut log = vec![];
+    let rc = run_daily_with(&settings(true), &mut || Err("нет диска K".into()), &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+    assert_eq!(rc, 0);
+    assert!(f.calls.is_empty());
+    assert!(log.iter().any(|l| l.contains("нет диска K")), "{log:#?}");
+}
+
+#[test]
+fn logon_installs_for_loaded_profiles_and_reports_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "old.000", "oldname", VALID);
+    let mut f = fake(r);
+    let mut log = vec![];
+    let rc = run_logon_with(&mut || Ok(world(r, vec![], Some(VOL))), &mut f, &mut |l| log.push(l.to_string()));
+    assert_eq!(rc, 0, "{log:#?}");
+    assert_eq!(f.calls, [format!(r"add {S1} {VOL}\old.000\0001")]);
+    assert!(r.join("old.000").is_dir(), "вход не переименовывает");
+
+    let mut f = Fake { fail_add: true, ..fake(r) };
+    let rc = run_logon_with(&mut || Ok(world(r, vec![], Some(VOL))), &mut f, &mut |_| {});
+    assert_eq!(rc, 1);
+
+    let mut f = fake(r);
+    let rc = run_logon_with(&mut || Err("нет диска K".into()), &mut f, &mut |_| {});
+    assert_eq!(rc, 0);
+}
