@@ -6,6 +6,7 @@ pub const REPO: &str = "Ubronies/RustyCertFixer";
 /// Открытый ключ выпусков; закрытый лежит вне репозитория (`%USERPROFILE%\.rcf-release\release.key`).
 pub const PUBKEY: [u8; 32] = [0x5d, 0x3a, 0x70, 0xf0, 0x7e, 0x4a, 0x33, 0x2d, 0xb0, 0x92, 0xbb, 0xa8, 0x0f, 0x24, 0xd9, 0xec, 0x2b, 0xcf, 0xe9, 0x2c, 0x1d, 0xbf, 0x74, 0x61, 0xf8, 0x8b, 0xcd, 0x1f, 0xb8, 0xab, 0x21, 0x1e];
 const MAX_BYTES: usize = 50 * 1024 * 1024;
+const TOTAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 const NOT_FOUND: &str = "GitHub ответил 404";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +40,8 @@ pub fn url_allowed(url: &str) -> bool { url.starts_with(&format!("https://github
 pub fn parse_release(json: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = v.get("tag_name")?.as_str()?;
+    // только «v0.2.0»: метки с «-» и «+» не выпуски
+    if tag.contains(['-', '+']) { return None; }
     parse_version(tag)?;
     let urls: Vec<&str> = v.get("assets")?.as_array()?.iter()
         .filter_map(|a| a.get("browser_download_url")?.as_str())
@@ -48,13 +51,80 @@ pub fn parse_release(json: &str) -> Option<Release> {
     Some(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), exe_url: find("rcf.exe"), sig_url: find("rcf.exe.sig") })
 }
 
-/// Подпись ed25519 (64 байта) над точными байтами exe, проверка нашим `PUBKEY`.
-pub fn verify_sig(exe: &[u8], sig: &[u8]) -> Result<(), String> { verify_with(&PUBKEY, exe, sig) }
+/// Что подписывается: версия связана с exe, старый подписанный выпуск не выдать за новый.
+pub fn signed_message(exe: &[u8], version: &str) -> Vec<u8> {
+    let mut m = b"RCF-release\0".to_vec();
+    m.extend_from_slice(version.as_bytes());
+    m.push(0);
+    m.extend_from_slice(exe);
+    m
+}
 
-pub fn verify_with(key: &[u8; 32], exe: &[u8], sig: &[u8]) -> Result<(), String> {
+/// Подпись ed25519 (64 байта) над версией и точными байтами exe, проверка нашим `PUBKEY`.
+pub fn verify_sig(exe: &[u8], sig: &[u8], version: &str) -> Result<(), String> { verify_with(&PUBKEY, exe, sig, version) }
+
+pub fn verify_with(key: &[u8; 32], exe: &[u8], sig: &[u8], version: &str) -> Result<(), String> {
     let key = ed25519_dalek::VerifyingKey::from_bytes(key).map_err(|_| "неверный открытый ключ")?;
     let sig: [u8; 64] = sig.try_into().map_err(|_| "подпись должна быть 64 байта")?;
-    key.verify_strict(exe, &ed25519_dalek::Signature::from_bytes(&sig)).map_err(|_| "подпись не совпала".to_string())
+    key.verify_strict(&signed_message(exe, version), &ed25519_dalek::Signature::from_bytes(&sig)).map_err(|_| "подпись не совпала".to_string())
+}
+
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+/// Запись, дозапись, удаление в папке, смена прав и владельца, GENERIC_WRITE/ALL.
+const WRITE_BITS: u32 = 0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+
+/// Чистое решение по владельцу и разрешающим ACE (SID строкой, маска доступа).
+pub fn dir_verdict(owner: &str, allow: &[(String, u32)]) -> Result<(), String> {
+    let ok = |sid: &str| matches!(sid, "S-1-5-32-544" | "S-1-5-18" | "S-1-3-0") || sid == TRUSTED_INSTALLER;
+    if !ok(owner) || owner == "S-1-3-0" { return Err(format!("владелец папки {owner}, не Администраторы")); }
+    match allow.iter().find(|(sid, m)| m & WRITE_BITS != 0 && !ok(sid)) {
+        Some((sid, _)) => Err(format!("{sid} может писать в папку")),
+        None => Ok(()),
+    }
+}
+
+/// Папка программы недоступна на запись обычным пользователям: иначе подмена exe выполнится от SYSTEM.
+pub fn exe_dir_safe(dir: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, OWNER_SECURITY_INFORMATION};
+    let sid_str = |sid: *mut core::ffi::c_void| -> Option<String> {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: sid валиден (из дескриптора), p выделяет система и освобождаем ниже
+        unsafe {
+            if ConvertSidToStringSidW(sid, &mut p) == 0 { return None; }
+            let r = crate::winsys::from_wide(p);
+            LocalFree(p.cast());
+            Some(r)
+        }
+    };
+    let (mut owner, mut dacl, mut sd) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: путь с нулём; выходные указатели смотрят внутрь sd, который освобождаем в конце
+    let rc = unsafe {
+        GetNamedSecurityInfoW(crate::winsys::wide(&dir.to_string_lossy()).as_ptr(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd)
+    };
+    if rc != 0 { return Err(format!("права папки {} не прочитаны (код {rc})", dir.display())); }
+    let r = (|| {
+        let owner = sid_str(owner).ok_or("владелец папки не разобран")?;
+        if dacl.is_null() { return Err("у папки нет списка доступа (все могут писать)".to_string()); }
+        let mut allow = Vec::new();
+        // SAFETY: dacl — ACL внутри sd; индексы в пределах AceCount
+        unsafe {
+            for i in 0..(*(dacl as *const ACL)).AceCount as u32 {
+                let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut ace) == 0 { return Err("список доступа не прочитан".to_string()); }
+                let a = ace as *const ACCESS_ALLOWED_ACE;
+                if (*a).Header.AceType != 0 { continue; } // только разрешающие
+                let sid = sid_str((&(*a).SidStart as *const u32).cast_mut().cast()).ok_or("SID не разобран")?;
+                allow.push((sid, (*a).Mask));
+            }
+        }
+        dir_verdict(&owner, &allow)
+    })();
+    // SAFETY: sd выделен GetNamedSecurityInfoW
+    unsafe { LocalFree(sd) };
+    r.map_err(|e| format!("{}: {e}", dir.display()))
 }
 
 /// GET по https через WinHTTP (прокси системы, редиректы сам). Тело не больше `max` байт.
@@ -65,6 +135,8 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let w = crate::winsys::wide;
     let (agent, host_w, path_w, get) = (w("RCF"), w(host), w(&path), w("GET"));
     let hdr = w("Accept: application/vnd.github+json\r\n");
+    let api = host == "api.github.com";
+    let started = std::time::Instant::now();
     struct H(*mut core::ffi::c_void);
     // SAFETY: хэндл WinHTTP закрывается один раз
     impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCloseHandle(self.0) }; } } }
@@ -78,7 +150,8 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
         if c.0.is_null() { return Err(err("соединение")); }
         let r = H(WinHttpOpenRequest(c.0, get.as_ptr(), path_w.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
         if r.0.is_null() { return Err(err("запрос")); }
-        if WinHttpSendRequest(r.0, hdr.as_ptr(), u32::MAX, std::ptr::null(), 0, 0, 0) == 0 { return Err(err("нет связи с GitHub")); }
+        let (h, hl) = if api { (hdr.as_ptr(), u32::MAX) } else { (std::ptr::null(), 0) };
+        if WinHttpSendRequest(r.0, h, hl, std::ptr::null(), 0, 0, 0) == 0 { return Err(err("нет связи с GitHub")); }
         if WinHttpReceiveResponse(r.0, std::ptr::null_mut()) == 0 { return Err(err("нет ответа GitHub")); }
         let (mut code, mut len) = (0u32, 4u32);
         WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), (&mut code as *mut u32).cast(), &mut len, std::ptr::null_mut());
@@ -91,6 +164,7 @@ fn https_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
             if WinHttpReadData(r.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 { return Err(err("обрыв загрузки")); }
             if n == 0 { break; }
             body.extend_from_slice(&buf[..n as usize]);
+            if started.elapsed() > TOTAL_BUDGET { return Err("загрузка длится дольше 5 минут".into()); }
             if body.len() > max { return Err("файл больше допустимого размера".into()); }
         }
         Ok(body)
@@ -105,7 +179,9 @@ fn place(exe: &Path, new: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&old);
     std::fs::rename(exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?;
     if let Err(e) = std::fs::rename(new, exe) {
-        let _ = std::fs::rename(&old, exe);
+        if std::fs::rename(&old, exe).is_err() {
+            return Err(format!("rcf.exe отсутствует, восстановите из {}: {e}", old.display()));
+        }
         return Err(format!("{}: {e}", exe.display()));
     }
     Ok(())
@@ -114,17 +190,26 @@ fn place(exe: &Path, new: &Path) -> Result<(), String> {
 /// Записать `<exe>.new` и поставить на место (запущенный exe переименовать можно, удалить — нет).
 pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
     let tmp = exe.with_extension("exe.new");
-    std::fs::write(&tmp, new_bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let write = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(new_bytes)?;
+        f.sync_all()
+    };
+    write().map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("{}: {e}", tmp.display()) })?;
     place(exe, &tmp).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 /// На старте: убрать `.old` от прошлого обновления (не вышло — не страшно).
 pub fn cleanup(exe: &Path) { let _ = std::fs::remove_file(old_path(exe)); }
 
-/// Ok(Some(текст для журнала)) — установлена новая версия, заработает со следующего запуска.
+/// Ok(Some(версия)) — установлена новая версия, заработает со следующего запуска.
 pub fn check_and_apply() -> Result<Option<String>, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     cleanup(&exe);
+    if let Some(dir) = exe.parent() {
+        exe_dir_safe(dir).map_err(|e| format!("Перенесите RCF в C:\\Program Files\\RCF — из этой папки обновление небезопасно ({e})"))?;
+    }
     let body = match https_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), 1024 * 1024) {
         Ok(b) => b,
         Err(e) if e == NOT_FOUND => return Ok(None),
@@ -137,9 +222,9 @@ pub fn check_and_apply() -> Result<Option<String>, String> {
     };
     let bytes = https_get(&exe_url, MAX_BYTES)?;
     let sig = https_get(&sig_url, 1024)?;
-    verify_sig(&bytes, &sig)?;
+    verify_sig(&bytes, &sig, &r.version)?;
     swap_in(&exe, &bytes)?;
-    Ok(Some(format!("Обновление: установлена версия {}, заработает при следующем запуске", r.version)))
+    Ok(Some(r.version))
 }
 
 #[cfg(test)]
@@ -154,28 +239,67 @@ mod tests {
     #[test]
     fn sig_ok() {
         let k = key(1);
-        let sig = k.sign(b"exe bytes").to_bytes();
-        assert!(verify_with(&pubk(&k), b"exe bytes", &sig).is_ok());
+        let sig = k.sign(&signed_message(b"exe bytes", "0.1.0")).to_bytes();
+        assert!(verify_with(&pubk(&k), b"exe bytes", &sig, "0.1.0").is_ok());
     }
 
     #[test]
     fn sig_wrong_key() {
-        let sig = key(1).sign(b"exe bytes").to_bytes();
-        assert!(verify_with(&pubk(&key(2)), b"exe bytes", &sig).is_err());
+        let sig = key(1).sign(&signed_message(b"exe bytes", "0.1.0")).to_bytes();
+        assert!(verify_with(&pubk(&key(2)), b"exe bytes", &sig, "0.1.0").is_err());
         // настоящий ключ выпусков не принимает подпись тестового
-        assert!(verify_sig(b"exe bytes", &sig).is_err());
+        assert!(verify_sig(b"exe bytes", &sig, "0.1.0").is_err());
     }
 
     #[test]
     fn sig_tampered_byte() {
         let k = key(1);
-        let sig = k.sign(b"exe bytes").to_bytes();
-        assert!(verify_with(&pubk(&k), b"exe bytez", &sig).is_err());
+        let sig = k.sign(&signed_message(b"exe bytes", "0.1.0")).to_bytes();
+        assert!(verify_with(&pubk(&k), b"exe bytez", &sig, "0.1.0").is_err());
         let mut bad = sig;
         bad[10] ^= 1;
-        assert!(verify_with(&pubk(&k), b"exe bytes", &bad).is_err());
-        assert!(verify_with(&pubk(&k), b"exe bytes", &sig[..63]).is_err());
-        assert!(verify_with(&pubk(&k), b"exe bytes", &[]).is_err());
+        assert!(verify_with(&pubk(&k), b"exe bytes", &bad, "0.1.0").is_err());
+        assert!(verify_with(&pubk(&k), b"exe bytes", &sig[..63], "0.1.0").is_err());
+        assert!(verify_with(&pubk(&k), b"exe bytes", &[], "0.1.0").is_err());
+    }
+
+    #[test]
+    fn sig_bound_to_version() {
+        let k = key(1);
+        let sig = k.sign(&signed_message(b"exe", "0.1.0")).to_bytes();
+        assert!(verify_with(&pubk(&k), b"exe", &sig, "0.1.0").is_ok());
+        assert!(verify_with(&pubk(&k), b"exe", &sig, "0.1.1").is_err(), "старую сборку не выдать за новую");
+        // подпись только над байтами exe (старый формат) не годится
+        assert!(verify_with(&pubk(&k), b"exe", &k.sign(b"exe").to_bytes(), "0.1.0").is_err());
+    }
+
+    #[test]
+    fn dir_verdict_rules() {
+        let a = |s: &str, m: u32| (s.to_string(), m);
+        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-18", 0x1f01ff), a("S-1-5-32-544", 0x1f01ff), a("S-1-5-32-545", 0x1200a9), a("S-1-3-0", 0x1000_0000)]).is_ok());
+        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-32-545", 0x2)]).is_err());
+        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-1-0", 0x4_0000)]).is_err());
+        assert!(dir_verdict("S-1-5-32-544", &[a("S-1-5-21-1-2-3-1001", 0x1f01ff)]).is_err());
+        assert!(dir_verdict("S-1-5-21-1-2-3-1001", &[]).is_err(), "чужой владелец");
+    }
+
+    #[test]
+    fn user_writable_dir_denied() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(exe_dir_safe(d.path()).is_err());
+    }
+
+    /// Зависит от ПК: `cargo test -- --ignored program_files_allowed`.
+    #[test]
+    #[ignore]
+    fn program_files_allowed() {
+        exe_dir_safe(Path::new(r"C:\Program Files")).unwrap();
+    }
+
+    #[test]
+    fn tags_with_suffix_rejected() {
+        assert_eq!(parse_release(r#"{"tag_name":"v0.2.0-beta","assets":[]}"#), None);
+        assert_eq!(parse_release(r#"{"tag_name":"v0.2.0+1","assets":[]}"#), None);
     }
 
     #[test]

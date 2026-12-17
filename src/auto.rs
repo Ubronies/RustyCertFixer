@@ -40,7 +40,7 @@ fn done(what: &str, ok: bool, log: &mut dyn FnMut(&str)) -> i32 {
 pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&str), revoked: &mut dyn FnMut(&[u8]) -> bool) -> i32 {
     if s.auto_update {
         match crate::update::check_and_apply() {
-            Ok(Some(m)) => log(&m),
+            Ok(Some(v)) => log(&format!("Обновление: установлена версия {v}, заработает при следующем запуске")),
             Ok(None) => {}
             Err(e) => log(&format!("Обновление: {e}")),
         }

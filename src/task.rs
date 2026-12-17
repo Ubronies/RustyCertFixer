@@ -85,6 +85,9 @@ pub fn task_set(enabled: bool) -> Result<(), String> {
         return a.and(b);
     }
     let exe = std::env::current_exe().map_err(|e| format!("путь к программе не определён: {e}"))?;
+    if let Some(dir) = exe.parent() {
+        crate::update::exe_dir_safe(dir).map_err(|e| format!("Перенесите RCF в C:\\Program Files\\RCF — из этой папки автоматический режим небезопасен ({e})"))?;
+    }
     let exe = exe.to_string_lossy();
     create(DAILY, &daily_xml(&exe))?;
     create(LOGON, &logon_xml(&exe)).map_err(|e| match delete(DAILY) {

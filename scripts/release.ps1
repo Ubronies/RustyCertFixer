@@ -11,6 +11,10 @@ try {
     $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
     $key = Join-Path $env:USERPROFILE '.rcf-release\release.key'
     if (-not (Test-Path $key)) { throw "no signing key: $key (cargo run --example sign -- keygen <path>)" }
+    # The signed build must match a commit: no uncommitted changes.
+    if (git status --porcelain) { throw "working tree is dirty: commit first" }
+    $head = (git rev-parse HEAD).Trim()
+    if ($Publish -and -not (git branch -r --contains $head)) { throw "HEAD $head is not on origin: push first" }
     # Installed copies update themselves: never publish a build whose tests fail.
     cargo test
     if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
@@ -21,9 +25,9 @@ try {
     New-Item -ItemType Directory -Force $dist | Out-Null
     $exe = Join-Path $dist 'rcf.exe'
     Copy-Item (Join-Path $target 'release\rcf.exe') $exe -Force
-    cargo run -q --example sign -- sign $key $exe
+    cargo run -q --example sign -- sign $key $exe $version
     if ($LASTEXITCODE -ne 0) { throw "signing failed ($LASTEXITCODE)" }
-    cargo run -q --example sign -- verify $exe "$exe.sig"
+    cargo run -q --example sign -- verify $exe "$exe.sig" $version
     if ($LASTEXITCODE -ne 0) { throw "signature does not match the embedded PUBKEY ($LASTEXITCODE)" }
     $mb = [math]::Round((Get-Item $exe).Length / 1MB, 1)
     Write-Host "Built and signed: $exe ($mb MB), version $version" -ForegroundColor Green
@@ -35,7 +39,7 @@ try {
         $exists = $LASTEXITCODE -eq 0
         $ErrorActionPreference = 'Stop'
         if ($exists) { throw "Release v$version already exists: bump version in Cargo.toml" }
-        gh release create "v$version" $exe "$exe.sig" --repo Ubronies/RustyCertFixer --title "RCF $version" --generate-notes
+        gh release create "v$version" $exe "$exe.sig" --repo Ubronies/RustyCertFixer --target $head --title "RCF $version" --generate-notes
         if ($LASTEXITCODE -ne 0) { throw "gh release create failed ($LASTEXITCODE)" }
         Write-Host "Published v$version" -ForegroundColor Green
     }

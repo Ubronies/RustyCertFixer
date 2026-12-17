@@ -28,6 +28,22 @@ fn lock() -> Result<rcf::auto::AutoLock, String> {
     })
 }
 
+/// Обновление при старте окна: под мьютексом авторежима, занят — молча пропускаем.
+fn spawn_update(ui: &MainWindow) {
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let Ok(_lock) = rcf::auto::auto_lock(0) else { return };
+        match rcf::update::check_and_apply() {
+            Ok(Some(v)) => {
+                log(&format!("Обновление: установлена версия {v}"));
+                let _ = weak.upgrade_in_event_loop(move |ui| show(&ui, &format!("Установлена версия {v} — перезапустите RCF"), false));
+            }
+            Ok(None) => {}
+            Err(e) => log(&format!("Обновление: {e}")),
+        }
+    });
+}
+
 /// Что ждёт «Выполнить» в окне подтверждения.
 enum Pending {
     Exec { action: &'static str, label: &'static str, plan: Vec<Action> },
@@ -572,6 +588,7 @@ fn save_settings(ui: &MainWindow, st: Settings, err: Option<String>) {
 
 /// `demo` — выдуманный снимок (`--demo` в отладочной сборке): действия не выполняются.
 pub fn run(demo: Option<(World, RevCache)>) {
+    let demo_off = demo.is_none();
     let ui = MainWindow::new().unwrap();
     with(|s| {
         s.demo = demo.is_some();
@@ -613,6 +630,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
             load()
         }, apply_load),
     }
+    if demo_off && with(|s| s.settings.auto_update) { spawn_update(&ui); }
     ui.run().unwrap();
     // окно закрыто с открытым подтверждением: распакованное удаляется до выхода
     drop(with(|s| s.pending.take()));
