@@ -23,8 +23,9 @@ fn embed_resources() {
         .or_else(|| vers.iter().rev().map(|v| v.join("x64").join("rc.exe")).find(|p| p.exists()))
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
     let res_file = out.join("rcf.res");
-    let st = Command::new(rc).arg("/nologo").arg("/fo").arg(&res_file).arg(&rc_file).status().expect("rc.exe не найден");
+    let st = Command::new(rc).arg("/nologo").arg("/fo").arg(&res_file).arg(&rc_file).status().expect("rc.exe не найден: задайте RC=путь\\к\\rc.exe");
     assert!(st.success(), "rc.exe завершился с ошибкой");
+    println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rustc-link-arg-bins={}", res_file.display());
     for f in ["app.manifest", "ui/assets/icon.ico"] { println!("cargo:rerun-if-changed={f}"); }
 }

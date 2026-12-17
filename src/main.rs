@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 use rcf::winsys::{is_admin, wide};
 use slint::ComponentHandle;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
