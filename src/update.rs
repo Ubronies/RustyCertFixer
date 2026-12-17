@@ -236,12 +236,20 @@ fn place(exe: &Path, new: &Path) -> Result<(), String> {
     let had = exe.exists();
     if had { std::fs::rename(exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?; }
     if let Err(e) = std::fs::rename(new, exe) {
-        if had && std::fs::rename(&old, exe).is_err() {
+        if had && restore_old(exe).is_err() {
             return Err(format!("rcf.exe отсутствует, восстановите из {}: {e}", old.display()));
         }
         return Err(format!("{}: {e}", exe.display()));
     }
     Ok(())
+}
+
+/// Откат `place`: `.old` обратно на место exe; `.old` нет (первая установка) — exe просто убирается.
+pub fn restore_old(exe: &Path) -> Result<(), String> {
+    let old = old_path(exe);
+    let _ = std::fs::remove_file(exe);
+    if old.exists() { std::fs::rename(&old, exe).map_err(|e| format!("{}: {e}", old.display())) }
+    else if exe.exists() { Err(format!("{} не удалён", exe.display())) } else { Ok(()) }
 }
 
 /// Записать `<exe>.new` и поставить на место (запущенный exe переименовать можно, удалить — нет).
@@ -467,6 +475,22 @@ mod tests {
         assert!(swap_in(&exe, b"MZnew").is_err());
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZold");
         assert!(!old_path(&exe).exists());
+    }
+
+    #[test]
+    fn restore_old_after_swap() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = d.path().join("rcf.exe");
+        std::fs::write(&exe, b"MZold").unwrap();
+        swap_in(&exe, b"MZnew").unwrap();
+        restore_old(&exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZold");
+        assert!(!old_path(&exe).exists());
+        // первая установка: прежнего exe не было — новый просто убирается
+        let fresh = d.path().join("fresh.exe");
+        swap_in(&fresh, b"MZnew").unwrap();
+        restore_old(&fresh).unwrap();
+        assert!(!fresh.exists());
     }
 
     #[test]

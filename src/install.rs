@@ -117,8 +117,9 @@ fn file_version(exe: &Path) -> Option<String> {
         let (mut info, mut len): (*mut core::ffi::c_void, u32) = (std::ptr::null_mut(), 0);
         if VerQueryValueW(buf.as_ptr().cast(), wide("\\").as_ptr(), &mut info, &mut len) == 0
             || info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() { return None; }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        Some(fixed_version(f.dwFileVersionMS, f.dwFileVersionLS))
+        // выравнивание внутри буфера не гарантировано
+        let f = std::ptr::read_unaligned(info as *const VS_FIXEDFILEINFO);
+        (f.dwSignature == 0xFEEF_04BD).then(|| fixed_version(f.dwFileVersionMS, f.dwFileVersionLS))
     }
 }
 
@@ -136,8 +137,8 @@ pub fn take_over() -> bool {
         Err(e) => { crate::applog::log(&format!("Установка: {e}")); return false; }
     };
     let me = match std::env::current_exe() { Ok(m) => m, Err(_) => return false };
-    let complete = p.lnk.exists() && p.uninstall_lnk.exists() && registered_version().is_some();
     let (file, reg) = (file_version(&p.exe), registered_version());
+    let complete = p.lnk.exists() && p.uninstall_lnk.exists() && reg.is_some();
     let installed = known_version(p.exe.exists(), file.as_deref(), reg.as_deref());
     match on_start(same_file(&me, &p.exe), false, complete, installed, VERSION) {
         Start::Here => false,
@@ -171,8 +172,8 @@ fn install(me: &Path, p: &Paths) -> Result<(), String> {
         .map_err(|e| format!("RCF не установлена: {e}\n\nЕсли RCF открыта из {}, закройте её и запустите эту копию снова.", p.dir.display()))?;
     // папка наследует права Program Files; если кто-то их ослабил — не оставляем exe, который запустит SYSTEM
     if let Err(e) = crate::update::trusted_path(&p.exe) {
-        let _ = std::fs::remove_file(&p.exe);
-        return Err(format!("RCF не установлена: {e}"));
+        let back = crate::update::restore_old(&p.exe).err().map_or(String::new(), |r| format!("\n\nПрежняя версия не вернулась: {r}"));
+        return Err(format!("RCF не установлена: {e}{back}"));
     }
     link_up(p);
     crate::applog::log(&format!("Установлена версия {VERSION} в {}", p.dir.display()));
@@ -264,8 +265,8 @@ fn remove_dir_later(dir: &Path) {
 /// ProgramData\RCF (настройки, журнал) и копии на K остаются; K, хранилища и ключи не трогаем.
 pub fn uninstall() {
     if message("Удалить RCF?\n\nАвторежим выключится, ключи и сертификаты останутся как есть.", MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
-    // ночная обработка не должна оказаться посреди удаления; замок отпускается при выходе из функции, в этом же потоке
-    let _lock = match crate::auto::auto_lock(30_000) {
+    // ночная обработка не должна оказаться посреди удаления; замок отпускаем в этом же потоке, до итогового окна
+    let lock = match crate::auto::auto_lock(30_000) {
         Ok(l) => l,
         Err(crate::auto::LockError::Busy) => { message("RCF не удалена: идёт автоматическая обработка, попробуйте позже.", MB_OK | MB_ICONINFORMATION); return; }
         Err(crate::auto::LockError::Other(e)) => { message(&format!("RCF не удалена: {e}"), MB_OK | MB_ICONERROR); return; }
@@ -287,9 +288,10 @@ pub fn uninstall() {
     let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, k.as_ptr()) };
     if rc != 0 && rc != ERROR_FILE_NOT_FOUND { problems.push(format!("запись в «Приложениях» не удалена: код {rc}")); }
     crate::applog::log("RCF удалена");
+    drop(lock);
     let extra = if problems.is_empty() { String::new() } else { format!("\n\nНе получилось: {}", problems.join("; ")) };
-    message(&format!("RCF удалена. Папка {} исчезнет в течение минуты после того, как закроются все окна RCF.\n\n\
-                      Настройки и журнал оставлены в C:\\ProgramData\\RCF, копии ключей — в K:\\_RCF\\backup.{extra}", p.dir.display()),
+    message(&format!("RCF удалена. Закройте все окна RCF — папка в Program Files удалится в течение минуты.\n\n\
+                      Настройки и журнал оставлены в C:\\ProgramData\\RCF, копии ключей — в K:\\_RCF\\backup.{extra}"),
             MB_OK | MB_ICONINFORMATION);
     // после сообщения: cmd ждёт, пока этот процесс выйдет и отпустит exe
     remove_dir_later(&p.dir);
