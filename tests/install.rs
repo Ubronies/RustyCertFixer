@@ -1,20 +1,44 @@
-use rcf::install::{Paths, Start, is_dev_path, on_start, plain, ps_quote, uninstall_command};
+use rcf::install::{Installed, Paths, Start, fixed_version, is_dev_path, known_version, on_start, plain, ps_quote, uninstall_command};
 use std::path::{Path, PathBuf};
 
 #[test]
 fn start_decision() {
-    // из Program Files и сборка разработчика — работаем как есть
-    assert_eq!(on_start(true, false, Some("0.1.0"), "0.1.0"), Start::Here);
-    assert_eq!(on_start(false, true, None, "0.1.0"), Start::Here);
-    assert_eq!(on_start(false, true, Some("0.0.1"), "0.1.0"), Start::Here);
+    use Installed::*;
+    let v = Version("0.1.0");
+    // сборка разработчика — всегда как есть
+    assert_eq!(on_start(false, true, false, Missing, "0.1.0"), Start::Here);
+    assert_eq!(on_start(true, true, false, v, "0.1.0"), Start::Here);
+    // установленная копия: всё на месте — работаем, нет ярлыка или записи — дочинить (ручная копия)
+    assert_eq!(on_start(true, false, true, v, "0.1.0"), Start::Here);
+    assert_eq!(on_start(true, false, false, v, "0.1.0"), Start::Repair);
     // не установлена или установлена старее — ставим поверх
-    assert_eq!(on_start(false, false, None, "0.1.0"), Start::Install);
-    assert_eq!(on_start(false, false, Some("0.0.9"), "0.1.0"), Start::Install);
+    assert_eq!(on_start(false, false, true, Missing, "0.1.0"), Start::Install);
+    assert_eq!(on_start(false, false, true, Version("0.0.9"), "0.1.0"), Start::Install);
     // та же версия или новее — запускаем установленную, не откатываем
-    assert_eq!(on_start(false, false, Some("0.1.0"), "0.1.0"), Start::RunInstalled);
-    assert_eq!(on_start(false, false, Some("0.2.0"), "0.1.0"), Start::RunInstalled);
-    // непонятная версия в реестре — переустановить
-    assert_eq!(on_start(false, false, Some("мусор"), "0.1.0"), Start::Install);
+    assert_eq!(on_start(false, false, true, v, "0.1.0"), Start::RunInstalled);
+    assert_eq!(on_start(false, false, true, Version("0.2.0"), "0.1.0"), Start::RunInstalled);
+    // версию установленной не прочитать — не перезаписываем
+    assert_eq!(on_start(false, false, true, Unreadable, "0.1.0"), Start::Blocked);
+}
+
+#[test]
+fn installed_version_sources() {
+    use Installed::*;
+    // exe нет — установки нет, что бы ни было в реестре
+    assert_eq!(known_version(false, None, Some("0.3.0")), Missing);
+    // версия из самого exe важнее реестра (ручная копия поверх)
+    assert_eq!(known_version(true, Some("0.2.0"), Some("0.1.0")), Version("0.2.0"));
+    assert_eq!(known_version(true, None, Some("0.1.0")), Version("0.1.0"));
+    assert_eq!(known_version(true, Some("мусор"), Some("0.1.0")), Version("0.1.0"));
+    assert_eq!(known_version(true, None, None), Unreadable);
+    assert_eq!(known_version(true, Some("мусор"), Some("x")), Unreadable);
+}
+
+#[test]
+fn fixed_file_version() {
+    // VS_FIXEDFILEINFO: FILEVERSION 0, 1, 2, 0 → MS = 0<<16|1, LS = 2<<16|0
+    assert_eq!(fixed_version(1, 2 << 16), "0.1.2");
+    assert_eq!(fixed_version((1 << 16) | 9, (3 << 16) | 7), "1.9.3");
 }
 
 #[test]

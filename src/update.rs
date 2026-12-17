@@ -229,13 +229,14 @@ fn https_get(url: &str, max: usize, deadline: std::time::Instant) -> Result<Vec<
 
 fn old_path(exe: &Path) -> PathBuf { exe.with_extension("exe.old") }
 
-/// Шаги 3–5: текущий exe → `.old`, `new` на его место; не вышло — `.old` назад.
+/// Шаги 3–5: текущий exe → `.old`, `new` на его место; не вышло — `.old` назад. Exe ещё нет (первая установка) — просто `new` на место.
 fn place(exe: &Path, new: &Path) -> Result<(), String> {
     let old = old_path(exe);
     let _ = std::fs::remove_file(&old);
-    std::fs::rename(exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let had = exe.exists();
+    if had { std::fs::rename(exe, &old).map_err(|e| format!("{}: {e}", exe.display()))?; }
     if let Err(e) = std::fs::rename(new, exe) {
-        if std::fs::rename(&old, exe).is_err() {
+        if had && std::fs::rename(&old, exe).is_err() {
             return Err(format!("rcf.exe отсутствует, восстановите из {}: {e}", old.display()));
         }
         return Err(format!("{}: {e}", exe.display()));

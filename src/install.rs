@@ -5,6 +5,7 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegDeleteTreeW, RegSetValueExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
 use crate::winsys::{reg_create, reg_get_string, reg_open, wide};
@@ -56,16 +57,37 @@ pub fn is_dev_build() -> bool {
     })
 }
 
+/// Что стоит в Program Files\RCF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed<'a> { Missing, Version(&'a str), Unreadable }
+
+/// Версия установленной копии: из VERSIONINFO самого exe (ручная копия поверх — тоже), иначе из «Приложений».
+pub fn known_version<'a>(exists: bool, file: Option<&'a str>, reg: Option<&'a str>) -> Installed<'a> {
+    let ok = |v: &Option<&'a str>| v.filter(|v| crate::update::parse_version(v).is_some());
+    match (exists, ok(&file).or(ok(&reg))) {
+        (false, _) => Installed::Missing,
+        (true, Some(v)) => Installed::Version(v),
+        (true, None) => Installed::Unreadable,
+    }
+}
+
+/// «a.b.c» из VS_FIXEDFILEINFO (dwFileVersionMS, dwFileVersionLS).
+pub fn fixed_version(ms: u32, ls: u32) -> String { format!("{}.{}.{}", ms >> 16, ms & 0xFFFF, ls >> 16) }
+
 #[derive(Debug, PartialEq, Eq)]
-pub enum Start { Here, Install, RunInstalled }
+pub enum Start { Here, Repair, Install, RunInstalled, Blocked }
 
 /// Что делать при обычном запуске. `here` — запущены из Program Files\RCF, `dev` — сборка разработчика,
-/// `installed` — версия из «Приложений». Нет установки или она старее — ставим; та же или новее — запускаем её.
-pub fn on_start(here: bool, dev: bool, installed: Option<&str>, ours: &str) -> Start {
+/// `complete` — ярлыки и запись в «Приложениях» на месте. Нет установки или она старее — ставим;
+/// та же или новее — запускаем её; версию не прочитать — не перезаписываем (вдруг откатим).
+pub fn on_start(here: bool, dev: bool, complete: bool, installed: Installed, ours: &str) -> Start {
     match installed {
-        _ if here || dev => Start::Here,
-        Some(v) if crate::update::parse_version(v).is_some() && !crate::update::is_newer(ours, v) => Start::RunInstalled,
-        _ => Start::Install,
+        _ if dev => Start::Here,
+        _ if here => if complete { Start::Here } else { Start::Repair },
+        Installed::Missing => Start::Install,
+        Installed::Unreadable => Start::Blocked,
+        Installed::Version(v) if crate::update::is_newer(ours, v) => Start::Install,
+        Installed::Version(_) => Start::RunInstalled,
     }
 }
 
@@ -76,11 +98,28 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Версия установленной копии из «Приложений»; нет exe — установки нет.
-fn registered_version(p: &Paths) -> Option<String> {
-    if !p.exe.exists() { return None; }
+/// DisplayVersion из «Приложений».
+fn registered_version() -> Option<String> {
     let k = reg_open(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, windows_sys::Win32::System::Registry::KEY_READ).ok()?;
     reg_get_string(k.0, "DisplayVersion")
+}
+
+/// FILEVERSION из ресурсов exe (его ставит build.rs из версии пакета).
+fn file_version(exe: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+    let path = wide(&exe.to_string_lossy());
+    // SAFETY: путь с NUL; буфер нужного размера; VerQueryValueW отдаёт указатель внутрь buf, читаем до его освобождения
+    unsafe {
+        let n = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
+        if n == 0 { return None; }
+        let mut buf = vec![0u8; n as usize];
+        if GetFileVersionInfoW(path.as_ptr(), 0, n, buf.as_mut_ptr().cast()) == 0 { return None; }
+        let (mut info, mut len): (*mut core::ffi::c_void, u32) = (std::ptr::null_mut(), 0);
+        if VerQueryValueW(buf.as_ptr().cast(), wide("\\").as_ptr(), &mut info, &mut len) == 0
+            || info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() { return None; }
+        let f = &*(info as *const VS_FIXEDFILEINFO);
+        Some(fixed_version(f.dwFileVersionMS, f.dwFileVersionLS))
+    }
 }
 
 fn message(text: &str, flags: u32) -> i32 {
@@ -97,9 +136,19 @@ pub fn take_over() -> bool {
         Err(e) => { crate::applog::log(&format!("Установка: {e}")); return false; }
     };
     let me = match std::env::current_exe() { Ok(m) => m, Err(_) => return false };
-    match on_start(same_file(&me, &p.exe), false, registered_version(&p).as_deref(), VERSION) {
+    let complete = p.lnk.exists() && p.uninstall_lnk.exists() && registered_version().is_some();
+    let (file, reg) = (file_version(&p.exe), registered_version());
+    let installed = known_version(p.exe.exists(), file.as_deref(), reg.as_deref());
+    match on_start(same_file(&me, &p.exe), false, complete, installed, VERSION) {
         Start::Here => false,
+        Start::Repair => { link_up(&p); false }
         Start::RunInstalled => launch(&p.exe).is_ok(),
+        Start::Blocked => {
+            message(&format!("В {} уже есть RCF, но её версию не прочитать. Чтобы случайно не поставить старую версию, \
+                              удалите ту RCF («Параметры → Приложения» или папку вручную) и запустите эту копию снова.", p.dir.display()),
+                    MB_OK | MB_ICONERROR);
+            true
+        }
         Start::Install => match install(&me, &p) {
             Ok(()) => true,
             Err(e) => { message(&e, MB_OK | MB_ICONERROR); true }
@@ -107,22 +156,25 @@ pub fn take_over() -> bool {
     }
 }
 
+/// Ярлыки и запись в «Приложения». Не вышло — только в журнал: следующий запуск установленной копии дочинит.
+fn link_up(p: &Paths) {
+    if let Err(e) = shortcuts(p) { crate::applog::log(&format!("Установка: {e}")); }
+    if let Err(e) = register(p) { crate::applog::log(&format!("Установка: {e}")); }
+}
+
 /// Копия себя в Program Files\RCF, проверка прав, ярлыки, «Приложения», запуск установленной.
 fn install(me: &Path, p: &Paths) -> Result<(), String> {
     std::fs::create_dir_all(&p.dir).map_err(|e| format!("RCF не установлена: {}: {e}", p.dir.display()))?;
-    if let Err(e) = std::fs::copy(me, &p.exe) {
-        // 32 — файл занят: установленная RCF сейчас открыта
-        return Err(if e.raw_os_error() == Some(32) {
-            format!("RCF уже открыта из {}. Закройте её и запустите эту копию снова — она обновит установку.", p.dir.display())
-        } else { format!("RCF не установлена: {}: {e}", p.exe.display()) });
-    }
+    let bytes = std::fs::read(me).map_err(|e| format!("RCF не установлена: {}: {e}", me.display()))?;
+    // через .new и переименование: недописанный exe на месте установленного не окажется
+    crate::update::swap_in(&p.exe, &bytes)
+        .map_err(|e| format!("RCF не установлена: {e}\n\nЕсли RCF открыта из {}, закройте её и запустите эту копию снова.", p.dir.display()))?;
     // папка наследует права Program Files; если кто-то их ослабил — не оставляем exe, который запустит SYSTEM
     if let Err(e) = crate::update::trusted_path(&p.exe) {
         let _ = std::fs::remove_file(&p.exe);
         return Err(format!("RCF не установлена: {e}"));
     }
-    shortcuts(p)?;
-    register(p)?;
+    link_up(p);
     crate::applog::log(&format!("Установлена версия {VERSION} в {}", p.dir.display()));
     launch(&p.exe).map_err(|e| format!("RCF установлена, но не запустилась: {e}"))
 }
@@ -136,7 +188,7 @@ fn shortcut(lnk: &Path, target: &Path, args: &str, desc: &str) -> Result<(), Str
         ps_quote(&format!("{},0", target.display())), ps_quote(desc),
     );
     let ps = crate::winsys::system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe");
-    let out = Command::new(ps).args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let out = Command::new(ps).current_dir(crate::winsys::system_dir()).args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .creation_flags(CREATE_NO_WINDOW).output().map_err(|e| format!("PowerShell не запустился: {e}"))?;
     if !out.status.success() { return Err(format!("ярлык не создался: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(())
@@ -197,18 +249,27 @@ fn launch(exe: &Path) -> std::io::Result<()> {
     c.spawn().map(drop)
 }
 
-/// Удалить папку после выхода всех копий (свой exe, пока работает, не удалить).
+/// Удалить папку после выхода всех копий (свой exe, пока работает, не удалить): до 60 попыток раз в секунду.
+/// Все программы — полными путями из System32 и рабочая папка System32: подложенный ping.exe не запустится от администратора.
 fn remove_dir_later(dir: &Path) {
-    let d = dir.display();
-    let _ = Command::new(crate::winsys::system_dir().join("cmd.exe"))
-        .raw_arg(format!("/c for /l %i in (1,1,30) do @(ping -n 2 127.0.0.1 >nul & if exist \"{d}\" rmdir /s /q \"{d}\")"))
-        .current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW).spawn();
+    let sys = crate::winsys::system_dir();
+    let (d, ping) = (dir.display(), sys.join("ping.exe"));
+    let ping = ping.display();
+    let _ = Command::new(sys.join("cmd.exe"))
+        .raw_arg(format!("/c for /l %i in (1,1,60) do @if exist \"{d}\" (\"{ping}\" -n 2 127.0.0.1 >nul & rmdir /s /q \"{d}\" 2>nul)"))
+        .current_dir(&sys).creation_flags(CREATE_NO_WINDOW).spawn();
 }
 
 /// `rcf.exe --uninstall`: авторежим выключить, задачи, ярлыки, запись и Program Files\RCF убрать.
 /// ProgramData\RCF (настройки, журнал) и копии на K остаются; K, хранилища и ключи не трогаем.
 pub fn uninstall() {
     if message("Удалить RCF?\n\nАвторежим выключится, ключи и сертификаты останутся как есть.", MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+    // ночная обработка не должна оказаться посреди удаления; замок отпускается при выходе из функции, в этом же потоке
+    let _lock = match crate::auto::auto_lock(30_000) {
+        Ok(l) => l,
+        Err(crate::auto::LockError::Busy) => { message("RCF не удалена: идёт автоматическая обработка, попробуйте позже.", MB_OK | MB_ICONINFORMATION); return; }
+        Err(crate::auto::LockError::Other(e)) => { message(&format!("RCF не удалена: {e}"), MB_OK | MB_ICONERROR); return; }
+    };
     let p = match Paths::system() {
         Ok(p) => p,
         Err(e) => { message(&format!("RCF не удалена: {e}"), MB_OK | MB_ICONERROR); return; }
@@ -223,10 +284,13 @@ pub fn uninstall() {
     let _ = std::fs::remove_dir(&p.folder); // только если там больше нет программ Rusty Inc
     let k = wide(UNINSTALL_KEY);
     // SAFETY: строка с NUL
-    unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, k.as_ptr()) };
-    remove_dir_later(&p.dir);
+    let rc = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, k.as_ptr()) };
+    if rc != 0 && rc != ERROR_FILE_NOT_FOUND { problems.push(format!("запись в «Приложениях» не удалена: код {rc}")); }
     crate::applog::log("RCF удалена");
     let extra = if problems.is_empty() { String::new() } else { format!("\n\nНе получилось: {}", problems.join("; ")) };
-    message(&format!("RCF удалена.\n\nНастройки и журнал оставлены в C:\\ProgramData\\RCF, копии ключей — в K:\\_RCF\\backup.{extra}"),
+    message(&format!("RCF удалена. Папка {} исчезнет в течение минуты после того, как закроются все окна RCF.\n\n\
+                      Настройки и журнал оставлены в C:\\ProgramData\\RCF, копии ключей — в K:\\_RCF\\backup.{extra}", p.dir.display()),
             MB_OK | MB_ICONINFORMATION);
+    // после сообщения: cmd ждёт, пока этот процесс выйдет и отпустит exe
+    remove_dir_later(&p.dir);
 }
