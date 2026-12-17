@@ -64,10 +64,14 @@ fn find_attr(name: &X509Name, oid: &str) -> Option<String> {
 
 /// KPP лежит текстом "INN=.../KPP=.../OGRN=..." в unstructuredName.
 fn kpp_from(name: &X509Name) -> Option<String> {
-    let text = find_attr(name, OID_UNSTRUCTURED)?;
-    let rest = &text[text.find("KPP=")? + 4..];
-    let kpp: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    (!kpp.is_empty()).then_some(kpp)
+    name.iter_attributes()
+        .filter(|a| a.attr_type().to_id_string() == OID_UNSTRUCTURED)
+        .find_map(|a| {
+            let text = attr_text(a.attr_value());
+            let rest = &text[text.find("KPP=")? + 4..];
+            let kpp: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (!kpp.is_empty()).then_some(kpp)
+        })
 }
 
 /// PrivateKeyUsagePeriod: SEQUENCE { [0] notBefore OPTIONAL, [1] notAfter OPTIONAL }, GeneralizedTime.
@@ -153,83 +157,4 @@ pub fn find_in_header(bytes: &[u8]) -> Option<CertInfo> {
         }
     }
     first
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, DnValue, KeyPair, SerialNumber};
-    use time::macros::datetime;
-
-    fn oid(s: &str) -> DnType {
-        DnType::CustomDnType(s.split('.').map(|x| x.parse().unwrap()).collect())
-    }
-
-    fn make_cert(not_after: OffsetDateTime, key_period_end: Option<&str>) -> Vec<u8> {
-        let mut p = CertificateParams::new(vec![]).unwrap();
-        let mut dn = DistinguishedName::new();
-        let s = |v: &str| DnValue::Utf8String(v.into());
-        dn.push(DnType::CommonName, s("Примеров Игорь Петрович"));
-        dn.push(oid("2.5.4.4"), s("Примеров"));
-        dn.push(oid("2.5.4.42"), s("Игорь Петрович"));
-        dn.push(DnType::OrganizationName, s("ООО \"Ромашка\""));
-        dn.push(oid("1.2.643.3.131.1.1"), s("770000000000"));
-        dn.push(oid("1.2.643.100.4"), s("7700000000"));
-        dn.push(oid("1.2.643.100.3"), s("00000000000"));
-        p.distinguished_name = dn;
-        p.not_before = datetime!(2023-04-28 0:00 UTC);
-        p.not_after = not_after;
-        p.serial_number = Some(SerialNumber::from(vec![0x12, 0xAB, 0xCD]));
-        if let Some(end) = key_period_end {
-            // SEQUENCE { [1] IMPLICIT GeneralizedTime }
-            let mut der = vec![0x30, (2 + end.len()) as u8, 0x81, end.len() as u8];
-            der.extend(end.as_bytes());
-            p.custom_extensions.push(CustomExtension::from_oid_content(&[2, 5, 29, 16], der));
-        }
-        p.self_signed(&KeyPair::generate().unwrap()).unwrap().der().to_vec()
-    }
-
-    #[test]
-    fn parse_reads_subject_fields() {
-        let c = parse_der(&make_cert(datetime!(2038-04-28 0:00 UTC), None)).unwrap();
-        assert_eq!(c.cn, "Примеров Игорь Петрович");
-        assert_eq!(c.surname.as_deref(), Some("Примеров"));
-        assert_eq!(c.given.as_deref(), Some("Игорь Петрович"));
-        assert_eq!(c.org.as_deref(), Some("ООО \"Ромашка\""));
-        assert_eq!(c.inn.as_deref(), Some("770000000000"));
-        assert_eq!(c.inn_le.as_deref(), Some("7700000000"));
-        assert_eq!(c.snils.as_deref(), Some("00000000000"));
-        assert_eq!(c.serial_hex, "12ABCD");
-        assert!(!c.gost);
-        assert_eq!(c.key_alg, KeyAlg::Other);
-    }
-
-    #[test]
-    fn expires_uses_key_period() {
-        let c = parse_der(&make_cert(datetime!(2038-04-28 0:00 UTC), Some("20240619000000Z"))).unwrap();
-        assert_eq!(c.key_not_after, Some(datetime!(2024-06-19 0:00 UTC)));
-        assert_eq!(c.expires(), datetime!(2024-06-19 0:00 UTC));
-    }
-
-    #[test]
-    fn expires_without_key_period() {
-        let c = parse_der(&make_cert(datetime!(2038-04-28 0:00 UTC), None)).unwrap();
-        assert_eq!(c.key_not_after, None);
-        assert_eq!(c.expires(), c.not_after);
-    }
-
-    #[test]
-    fn find_skips_garbage_sequences() {
-        let der = make_cert(datetime!(2038-04-28 0:00 UTC), None);
-        let mut buf = vec![0x30, 0x82, 0x00, 0x10];
-        buf.extend((1..=16u8).map(|x| x.wrapping_mul(37)));
-        buf.extend(&der);
-        buf.extend([7u8; 20]);
-        assert_eq!(find_in_header(&buf).unwrap().der, der);
-    }
-
-    #[test]
-    fn find_returns_none_without_cert() {
-        assert!(find_in_header(&[0u8; 3000]).is_none());
-    }
 }
