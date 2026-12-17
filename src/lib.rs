@@ -8,3 +8,4 @@ pub mod profiles;
 pub mod store;
 pub mod cpreg;
 pub mod revoke;
+pub mod ops;

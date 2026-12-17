@@ -1,0 +1,330 @@
+mod common;
+use common::{Spec, make_cert};
+use rcf::cert::{CertInfo, KeyAlg, parse_der};
+use rcf::container::{Container, encode_name_key, read_name_key, reader_fqcn, scan};
+use rcf::naming::{container_name, folder_name};
+use rcf::ops::*;
+use rcf::store::{ProvInfo, StoredCert};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use time::{OffsetDateTime, macros::datetime};
+
+const NOW: OffsetDateTime = datetime!(2026-12-17 12:00 UTC);
+const VALID: OffsetDateTime = datetime!(2028-03-16 0:00 UTC);
+const EXPIRED: OffsetDateTime = datetime!(2025-01-01 0:00 UTC);
+const VOL: &str = r"FAT12\TESTVOL_X";
+const S1: &str = "S-1-5-21-1-1-1-1001";
+const S2: &str = "S-1-5-21-1-1-1-1002";
+const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
+
+/// Выдуманный ГОСТ-сертификат с заданным сроком и отпечатком.
+fn cert(until: OffsetDateTime, t: u8) -> CertInfo {
+    let mut c = parse_der(&make_cert(Spec { not_after: until, ..Spec::default() })).unwrap();
+    c.thumbprint = [t; 20];
+    c.gost = true;
+    c.key_alg = KeyAlg::Gost2012_256;
+    c
+}
+
+fn cont(root: &Path, folder: &str, name: &str, cert: Option<CertInfo>, complete: bool, from_cer: bool) -> Container {
+    Container { dir: root.join(folder), folder: folder.into(), name: name.into(), complete, cert, cert_from_cer: from_cer }
+}
+
+fn stored(cert: CertInfo, container: &str) -> StoredCert {
+    StoredCert {
+        cert,
+        prov: Some(ProvInfo { container: container.into(), prov_name: "P".into(), prov_type: 80, key_spec: 1 }),
+    }
+}
+
+fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredCert>)>) -> World {
+    World {
+        root: root.into(),
+        containers,
+        stores: stores.into_iter().map(|(l, v)| (l.to_string(), v)).collect(),
+        reg: vec![],
+        now: NOW,
+        gost_only: false,
+        k_volume: Some(VOL.into()),
+    }
+}
+
+fn uniq(folder: &str) -> String { format!(r"{VOL}\{folder}\0001") }
+
+/// Контейнер на диске: сертификат в header.key после мусора.
+fn mk(root: &Path, folder: &str, name: &str, der: &[u8]) {
+    let d = root.join(folder);
+    fs::create_dir_all(d.join("backup (1)")).unwrap();
+    for f in FILES { fs::write(d.join(f), b"x").unwrap(); }
+    fs::write(d.join("backup (1)").join("old.key"), b"y").unwrap();
+    fs::write(d.join("name.key"), encode_name_key(name).unwrap()).unwrap();
+    let mut h = vec![1u8; 10];
+    h.extend(der);
+    fs::write(d.join("header.key"), h).unwrap();
+}
+
+/// Записывающая подделка: ничего настоящего не трогает.
+struct Fake { root: PathBuf, calls: Vec<String> }
+impl Fake {
+    fn new(root: &Path) -> Self { Fake { root: root.into(), calls: vec![] } }
+    fn mutations(&self) -> Vec<&String> { self.calls.iter().filter(|c| !c.starts_with("export")).collect() }
+}
+impl Effects for Fake {
+    fn unique_name(&mut self, fqcn: &str, _t: u32) -> Result<String, String> {
+        let name = fqcn.rsplit('\\').next().unwrap();
+        scan(&self.root).unwrap().into_iter().find(|c| c.name == name).map(|c| uniq(&c.folder)).ok_or_else(|| "нет контейнера".into())
+    }
+    fn store_add(&mut self, loc: &str, _der: &[u8], prov: &ProvInfo) -> Result<(), String> {
+        self.calls.push(format!("add {loc} {}", prov.container));
+        Ok(())
+    }
+    fn store_remove(&mut self, loc: &str, thumb: &[u8; 20]) -> Result<(), String> {
+        self.calls.push(format!("remove {loc} {:02X}", thumb[0]));
+        Ok(())
+    }
+    fn reg_remove(&mut self, key_path: &str) -> Result<(), String> {
+        self.calls.push(format!("regrm {key_path}"));
+        Ok(())
+    }
+    fn export_branch(&mut self, loc_or_key: &str, out: &Path) -> Result<(), String> {
+        self.calls.push(format!("export {loc_or_key}"));
+        fs::write(out, format!("fake {loc_or_key}")).map_err(|e| e.to_string())
+    }
+}
+
+fn zip_names(p: &Path) -> Vec<String> {
+    let z = zip::ZipArchive::new(fs::File::open(p).unwrap()).unwrap();
+    z.file_names().map(|n| n.unwrap().to_string()).collect()
+}
+
+fn set_readonly(p: &Path, ro: bool) {
+    let mut perm = fs::metadata(p).unwrap().permissions();
+    perm.set_readonly(ro);
+    fs::set_permissions(p, perm).unwrap();
+}
+
+#[test]
+fn rename_skips_already_named_and_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let c1 = cert(VALID, 1);
+    let (good_name, good_folder) = (container_name(&c1, &HashSet::new()), folder_name(&c1, &HashSet::new()).unwrap());
+    let w = world(r, vec![
+        cont(r, &good_folder, &good_name, Some(c1), true, false),
+        cont(r, "inc.000", "inc", Some(cert(datetime!(2029-01-01 0:00 UTC), 2)), false, false),
+        cont(r, "exp.000", "exp", Some(cert(EXPIRED, 3)), true, false),
+        cont(r, "broken.000", "broken", None, true, false),
+        cont(r, "same.000", "same", Some(cert(VALID, 4)), true, false), // тот же человек и дата, что у первого
+    ], vec![]);
+    let a = plan_rename(&w);
+    assert_eq!(a.len(), 1, "{a:?}");
+    let Action::Rename { dir, new_folder, new_name, old_name } = &a[0] else { panic!("{a:?}") };
+    assert_eq!(dir, &r.join("same.000"));
+    assert_eq!(old_name, "same");
+    assert_eq!(new_name, &format!("{good_name}_2"));
+    assert_ne!(new_folder.to_lowercase(), good_folder.to_lowercase());
+    assert!(new_folder.len() <= 12);
+}
+
+#[test]
+fn delete_never_touches_token_certs() {
+    let t = tempfile::tempdir().unwrap();
+    let w = world(t.path(), vec![], vec![(S1, vec![
+        stored(cert(EXPIRED, 1), r"\\.\Aktiv Rutoken lite 0\x"),
+        stored(cert(EXPIRED, 2), r"FAT12\OTHERVOL_Y\flash.000\ABCD"), // флешка
+        stored(cert(EXPIRED, 3), r"\\.\HDIMAGE\x"),
+        StoredCert { cert: cert(EXPIRED, 4), prov: None },
+    ])]);
+    assert_eq!(plan_delete_expired(&w), vec![]);
+}
+
+#[test]
+fn delete_removes_orphan_fat12_certs() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let mut rsa = cert(EXPIRED, 4);
+    rsa.gost = false;
+    let w = world(r, vec![cont(r, "alive.000", "alive", Some(cert(VALID, 9)), true, false)], vec![
+        (S1, vec![
+            stored(cert(EXPIRED, 1), &reader_fqcn(r, "gone")),
+            stored(cert(EXPIRED, 2), &uniq("gone.000")),
+            stored(cert(EXPIRED, 3), r"\\.\REGISTRY\gone"),
+            stored(rsa, &reader_fqcn(r, "gone")),            // не ГОСТ
+            stored(cert(EXPIRED, 5), &reader_fqcn(r, "alive")), // контейнер есть
+            stored(cert(EXPIRED, 6), &uniq("alive.000")),
+        ]),
+        ("LocalMachine", vec![stored(cert(EXPIRED, 1), &reader_fqcn(r, "gone"))]),
+    ]);
+    let got: HashSet<String> = plan_delete_expired(&w).iter().map(|a| format!("{a:?}")).collect();
+    let want: HashSet<String> = [(S1, 1), (S1, 2), (S1, 3), ("LocalMachine", 1)]
+        .iter().map(|(l, t)| format!("{:?}", Action::DeleteStoreCert { loc: l.to_string(), thumb: [*t; 20] })).collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn delete_keeps_valid() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "valid.000", "valid", Some(cert(VALID, 1)), true, false),
+        cont(r, "exp.000", "exp", Some(cert(EXPIRED, 2)), true, false),
+        cont(r, "cer.000", "cer", Some(cert(EXPIRED, 3)), true, true), // сертификат из .cer не сверен с ключом
+        cont(r, "broken.000", "broken", None, true, false),
+    ], vec![(S1, vec![
+        stored(cert(VALID, 1), &uniq("valid.000")),
+        stored(cert(EXPIRED, 2), &uniq("exp.000")),
+        stored(cert(VALID, 7), &reader_fqcn(r, "gone")), // ссылка битая, но срок не вышел
+    ])]);
+    assert_eq!(plan_delete_expired(&w), vec![
+        Action::DeleteStoreCert { loc: S1.into(), thumb: [2; 20] },
+        Action::DeleteDir { dir: r.join("exp.000") },
+    ]);
+}
+
+#[test]
+fn delete_primary_duplicate_relinks_to_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "a.000", "a", Some(cert(EXPIRED, 2)), true, false),
+        cont(r, "b.000", "b", Some(cert(EXPIRED, 2)), true, true), // копия, остаётся
+    ], vec![(S1, vec![stored(cert(EXPIRED, 2), &uniq("a.000"))])]);
+    assert_eq!(plan_delete_expired(&w), vec![
+        Action::Relink { thumb: [2; 20], old_fqcn: reader_fqcn(r, "a"), new_fqcn: reader_fqcn(r, "b") },
+        Action::DeleteDir { dir: r.join("a.000") },
+    ]);
+}
+
+#[test]
+fn install_uses_primary_of_duplicates() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "f1", "b-name", Some(cert(VALID, 1)), true, false),
+        cont(r, "f2", "a-name", Some(cert(VALID, 1)), true, false),
+        cont(r, "exp", "exp", Some(cert(EXPIRED, 2)), true, false),
+        cont(r, "cer", "cer", Some(cert(VALID, 3)), true, true),
+        cont(r, "inc", "inc", Some(cert(VALID, 4)), false, false),
+        cont(r, "done", "done", Some(cert(VALID, 5)), true, false),
+    ], vec![
+        (S1, vec![stored(cert(VALID, 5), &uniq("done"))]),
+        (S2, vec![stored(cert(VALID, 5), &reader_fqcn(r, "done"))]),
+        ("LocalMachine", vec![]),
+    ]);
+    assert_eq!(plan_install(&w, None), vec![Action::Install { profile_sid: None, thumb: [1; 20], fqcn: reader_fqcn(r, "a-name") }]);
+}
+
+fn disk_world(r: &Path, der: &[u8], stores: Vec<(&str, Vec<StoredCert>)>) -> World {
+    mk(r, "abcd.000", "oldname", der);
+    let cs = scan(r).unwrap();
+    world(r, cs, stores)
+}
+
+#[test]
+fn execute_rename_rolls_back_folder_on_name_key_error() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let w = disk_world(r, &der, vec![]);
+    let a = plan_rename(&w);
+    assert_eq!(a.len(), 1);
+    let nk = r.join("abcd.000").join("name.key");
+    set_readonly(&nk, true);
+    let mut fake = Fake::new(r);
+    let mut log = vec![];
+    let res = execute_with(&w, &a, "names", &mut |s| log.push(s.to_string()), &mut fake);
+    set_readonly(&nk, false);
+    let err = res.unwrap_err();
+    assert!(err.contains("1 ошиб"), "{err}");
+    assert_eq!(read_name_key(&fs::read(&nk).unwrap()).as_deref(), Some("oldname"));
+    let dirs: Vec<String> = fs::read_dir(r).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(dirs.len(), 2, "{dirs:?}"); // abcd.000 и _RCF
+    assert_eq!(log.iter().filter(|l| l.starts_with("Ошибка")).count(), 1, "{log:?}");
+    assert!(log.iter().any(|l| l.contains("папке возвращено старое имя")), "{log:?}");
+    assert!(fake.mutations().is_empty());
+}
+
+#[test]
+fn execute_aborts_when_backup_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let w = disk_world(r, &der, vec![(S1, vec![stored(parse_der(&der).unwrap(), &uniq("abcd.000"))]), (S2, vec![])]);
+    fs::write(r.join("_RCF"), b"file, not dir").unwrap();
+    let mut a = plan_rename(&w);
+    a.extend(plan_install(&w, None));
+    assert_eq!(a.len(), 2, "{a:?}");
+    let mut fake = Fake::new(r);
+    assert!(execute_with(&w, &a, "names", &mut |_| {}, &mut fake).is_err());
+    assert!(r.join("abcd.000").is_dir());
+    assert_eq!(read_name_key(&fs::read(r.join("abcd.000").join("name.key")).unwrap()).as_deref(), Some("oldname"));
+    assert!(fake.mutations().is_empty(), "{:?}", fake.calls);
+}
+
+#[test]
+fn execute_rename_relinks_and_backs_up() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let ci = parse_der(&der).unwrap();
+    let w = disk_world(r, &der, vec![
+        (S1, vec![stored(ci.clone(), &uniq("abcd.000"))]),
+        (S2, vec![stored(cert(VALID, 9), &uniq("other.000"))]),
+    ]);
+    let a = plan_rename(&w);
+    let Action::Rename { new_folder, new_name, .. } = &a[0] else { panic!() };
+    let mut fake = Fake::new(r);
+    let zip = execute_with(&w, &a, "names", &mut |_| {}, &mut fake).unwrap();
+    assert!(!r.join("abcd.000").exists());
+    assert_eq!(read_name_key(&fs::read(r.join(new_folder).join("name.key")).unwrap()).as_deref(), Some(new_name.as_str()));
+    assert_eq!(fake.calls, vec![format!("export {S1}"), format!("add {S1} {}", uniq(new_folder))]);
+    let names = zip_names(&zip);
+    for n in ["keys/abcd.000/name.key", "keys/abcd.000/backup (1)/old.key", "reg/0.reg", "manifest.txt"] {
+        assert!(names.iter().any(|x| x == n), "{n} not in {names:?}");
+    }
+}
+
+#[test]
+fn execute_delete_removes_dir_and_cert() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec { not_after: EXPIRED, ..Spec::default() });
+    let mut ci = parse_der(&der).unwrap();
+    ci.gost = true;
+    let mut w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), &uniq("abcd.000"))])]);
+    w.containers[0].cert.as_mut().unwrap().gost = true;
+    let a = plan_delete_expired(&w);
+    assert_eq!(a.len(), 2, "{a:?}");
+    let mut fake = Fake::new(r);
+    let zip = execute_with(&w, &a, "delete", &mut |_| {}, &mut fake).unwrap();
+    assert!(!r.join("abcd.000").exists());
+    assert_eq!(fake.mutations(), vec![&format!("remove {S1} {:02X}", ci.thumbprint[0])]);
+    let names = zip_names(&zip);
+    let cer = format!("certs/{}.cer", ci.thumbprint.iter().map(|b| format!("{b:02X}")).collect::<String>());
+    for n in ["keys/abcd.000/header.key", "keys/abcd.000/backup (1)/old.key", "reg/0.reg", cer.as_str(), "manifest.txt"] {
+        assert!(names.iter().any(|x| x == n), "{n} not in {names:?}");
+    }
+}
+
+#[test]
+fn execute_refuses_unplanned_delete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = disk_world(r, &make_cert(Spec::default()), vec![]);
+    let a = vec![Action::DeleteDir { dir: r.join("abcd.000") }];
+    let mut fake = Fake::new(r);
+    assert!(execute_with(&w, &a, "delete", &mut |_| {}, &mut fake).is_err());
+    assert!(r.join("abcd.000").join("header.key").exists());
+}
+
+#[test]
+fn describe_lists_every_action() {
+    let a = vec![
+        Action::DeleteDir { dir: "K:\\x.000".into() },
+        Action::DeleteStoreCert { loc: "LocalMachine".into(), thumb: [0xAB; 20] },
+    ];
+    let d = describe(&a);
+    assert_eq!(d.lines().count(), 2, "{d}");
+    assert!(d.contains("x.000") && d.contains("ABABAB"), "{d}");
+}
