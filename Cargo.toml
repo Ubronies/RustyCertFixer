@@ -44,3 +44,4 @@ opt-level = 3
 
 [dev-dependencies]
 rcgen = "0.14.12"
+tempfile = "3"
