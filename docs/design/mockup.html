@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>RCF — макет главного окна</title>
+<style>
+:root{
+  --paper:#FFFFFF; --chrome:#EEF1F6; --line:#DDE2EA; --line-soft:#EDF0F4;
+  --ink:#14213D; --ink-2:#4A5672; --ink-3:#7C869C;
+  --seal:#2F55C8; --seal-bg:#E9EEFB;
+  --ok:#23744A; --ok-bg:#E4F2EA; --soon:#A8650F; --soon-bg:#FBF0DD;
+  --dead:#B3261E; --dead-bg:#FBE7E5; --gray:#8A93A6; --gray-bg:#EEF0F3;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#C9D0DB;font:13px/1.45 "Segoe UI Variable Text","Segoe UI",sans-serif;color:var(--ink);padding:28px;display:flex;justify-content:center}
+.win{width:1280px;height:780px;background:var(--paper);border:1px solid #9AA4B5;display:grid;grid-template-rows:36px 56px 44px 1fr 52px;box-shadow:0 18px 50px rgba(20,33,61,.25)}
+.title{background:var(--chrome);display:flex;align-items:center;padding:0 0 0 14px;gap:10px;font-size:12px;color:var(--ink-2)}
+.title .mark{width:18px;height:18px;border-radius:50%;border:2px solid var(--seal);display:grid;place-items:center;font-size:9px;font-weight:700;color:var(--seal)}
+.title .sp{flex:1}.title .wb{width:46px;height:36px;display:grid;place-items:center;color:var(--ink-2)}
+.top{display:flex;align-items:center;padding:0 20px;gap:14px;border-bottom:1px solid var(--line)}
+.top h1{font:600 20px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:0;letter-spacing:-.2px}
+.top .sub{color:var(--ink-3)}
+.top .sp{flex:1}
+button{white-space:nowrap;font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--line);border-radius:6px;height:32px;padding:0 14px;cursor:pointer}
+button:hover{background:var(--chrome)}
+button.main{background:var(--seal);border-color:var(--seal);color:#fff}
+button.danger{color:var(--dead);border-color:#EBC3BF}
+button:focus-visible{outline:2px solid var(--seal);outline-offset:2px}
+.filters{display:flex;align-items:center;gap:4px;padding:0 20px;border-bottom:1px solid var(--line)}
+.chip{height:28px;padding:0 12px;border-radius:14px;display:flex;align-items:center;gap:6px;color:var(--ink-2);cursor:pointer}
+.chip b{font-weight:600;color:var(--ink)}
+.chip.on{background:var(--seal-bg);color:var(--seal)}.chip.on b{color:var(--seal)}
+.dot{width:8px;height:8px;border-radius:50%}
+.search{margin-left:auto;width:280px;height:30px;border:1px solid var(--line);border-radius:6px;padding:0 10px;font:inherit;color:var(--ink)}
+.body{display:grid;grid-template-columns:1fr 360px;min-height:0}
+.list{overflow:hidden;position:relative;border-right:1px solid var(--line)}
+.row{display:grid;grid-template-columns:28px 250px 1fr 92px 64px;align-items:center;height:50px;padding:0 16px 0 12px;border-bottom:1px solid var(--line-soft)}
+.row.head{height:34px;color:var(--ink-3);font-size:12px;border-bottom:1px solid var(--line);background:var(--paper);position:relative;z-index:2}
+.row.sel{background:#F3F6FD}
+.row:not(.head):hover{background:#F7F9FC}
+.cb{width:14px;height:14px;border:1.5px solid var(--ink-3);border-radius:3px}
+.row.sel .cb{background:var(--seal);border-color:var(--seal)}
+.who b{display:block;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who span{color:var(--ink-3);font-size:12px;white-space:nowrap}
+.track{position:relative;height:50px;margin:0 14px}
+.bar{position:absolute;top:21px;height:8px;border-radius:4px}
+.ghost{position:absolute;top:21px;height:8px;border-radius:0 4px 4px 0;background:repeating-linear-gradient(135deg,transparent 0 3px,#C9CED8 3px 4px);opacity:.9}
+.yr{position:absolute;top:0;bottom:0;border-left:1px dashed var(--line-soft)}
+.yrl{position:absolute;top:9px;font-size:11px;color:var(--ink-3);transform:translateX(-50%)}
+.today{position:absolute;top:0;bottom:0;width:0;border-left:2px solid var(--seal);z-index:1;pointer-events:none}
+.today-l{position:absolute;top:7px;transform:translateX(-50%);font-size:11px;font-weight:600;color:#fff;background:var(--seal);padding:1px 7px;border-radius:9px;z-index:3;white-space:nowrap}
+.date{font-variant-numeric:tabular-nums;font-weight:600}
+.date small{display:block;font-weight:400;font-size:11px}
+.users{font-variant-numeric:tabular-nums;color:var(--ink-2);text-align:right}
+.side{padding:18px 20px;overflow:hidden}
+.stamp{display:inline-flex;align-items:center;gap:6px;font-weight:600;font-size:12px;padding:3px 10px;border-radius:4px;border:1.5px solid currentColor;transform:rotate(-2deg)}
+.side h2{font:600 18px "Segoe UI Variable Display","Segoe UI",sans-serif;margin:12px 0 2px}
+.side .org{color:var(--ink-2);margin-bottom:14px}
+dl{display:grid;grid-template-columns:118px 1fr;gap:7px 10px;margin:0 0 16px}
+dt{color:var(--ink-3)}dd{margin:0;font-variant-numeric:tabular-nums}
+.sect{font-weight:600;margin:16px 0 8px;padding-top:14px;border-top:1px solid var(--line)}
+.mono{font-family:"Cascadia Mono",Consolas,monospace;font-size:12px}
+.old{color:var(--ink-3);text-decoration:line-through;text-decoration-color:var(--dead)}
+.new{color:var(--ink);background:var(--ok-bg);padding:1px 4px;border-radius:3px}
+.arrow{color:var(--ink-3);margin:2px 0}
+.inst{display:flex;gap:3px;margin:6px 0 4px}.inst i{flex:1;height:6px;border-radius:2px;background:var(--ok)}.inst i.no{background:var(--line)}
+.foot{display:flex;align-items:center;gap:10px;padding:0 20px;border-top:1px solid var(--line);background:var(--chrome)}
+.foot .sel{font-weight:600;margin-right:6px;white-space:nowrap}
+.foot .log{margin-left:auto;color:var(--ink-3);font-size:12px;display:flex;align-items:center;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.foot .log .dot{background:var(--ok)}
+</style>
+</head>
+<body>
+<div class="win" role="application" aria-label="Макет главного окна RCF">
+  <div class="title"><div class="mark">R</div>RCF — Rusty Cert Fixer · администратор<div class="sp"></div><div class="wb">—</div><div class="wb">▢</div><div class="wb">✕</div></div>
+
+  <div class="top">
+    <h1>Ключи на диске K</h1>
+    <span class="sub">50 контейнеров · проверено на отзыв сегодня в 03:00</span>
+    <div class="sp"></div>
+    <button>Открыть папку копий</button>
+    <button>Настройки</button>
+    <button class="main">Добавить из архива…</button>
+  </div>
+
+  <div class="filters">
+    <div class="chip on">Все <b>50</b></div>
+    <div class="chip"><span class="dot" style="background:var(--ok)"></span>Действуют <b>22</b></div>
+    <div class="chip"><span class="dot" style="background:var(--soon)"></span>Скоро истекают <b>3</b></div>
+    <div class="chip"><span class="dot" style="background:var(--dead)"></span>Истекли <b>24</b></div>
+    <div class="chip"><span class="dot" style="background:var(--gray)"></span>Неполные <b>1</b></div>
+    <input class="search" placeholder="Фамилия, организация или ИНН">
+  </div>
+
+  <div class="body">
+    <div class="list" id="list"></div>
+    <aside class="side">
+      <span class="stamp" style="color:var(--dead)">Истёк 19.06.2024</span>
+      <h2>Сидорова Анна Павловна</h2>
+      <div class="org">ООО «Ромашка-Электро», генеральный директор</div>
+      <dl>
+        <dt>ИНН</dt><dd>7800 000000</dd>
+        <dt>Выдал</dt><dd>УЦ «Пример-Тензор»</dd>
+        <dt>Сертификат до</dt><dd>28.04.2038</dd>
+        <dt>Ключ до</dt><dd style="color:var(--dead);font-weight:600">19.06.2024 — раньше сертификата</dd>
+        <dt>Отзыв</dt><dd>не отозван</dd>
+      </dl>
+      <div class="sect">Имена после «Привести имена»</div>
+      <div class="mono old">6f2e91a0-44c1-4d7b-9a3e-1c58… копия</div>
+      <div class="arrow">↓</div>
+      <div class="mono new">OOO_Romashka-Elektro_Sidorova_AP_do_19.06.2024</div>
+      <div style="height:10px"></div>
+      <div class="mono old">RMEL</div>
+      <div class="arrow">↓</div>
+      <div class="mono new">Romas-240619</div>
+      <div class="sect">Установлен в «Личное»</div>
+      <div class="inst"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="no"></i><i class="no"></i><i class="no"></i><i class="no"></i><i class="no"></i></div>
+      <div style="color:var(--ink-2)">у 9 из 14 пользователей и в реестре КриптоПро у 2</div>
+      <div style="display:flex;gap:8px;margin-top:18px">
+        <button class="danger">Удалить отовсюду…</button>
+        <button>Показать на K</button>
+      </div>
+    </aside>
+  </div>
+
+  <div class="foot">
+    <span class="sel">Выбрано 3</span>
+    <button>Привести имена</button>
+    <button>Установить всем</button>
+    <button>Проверить отзыв</button>
+    <button class="danger">Удалить истёкшие…</button>
+    <div class="log"><span class="dot"></span>03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip</div>
+  </div>
+</div>
+
+<script>
+const T0=new Date(2023,0,1), T1=new Date(2029,0,1), NOW=new Date(2026,11,17);
+const pct=d=>((d-T0)/(T1-T0)*100);
+const D=s=>{const[a,b,c]=s.split('.');return new Date(+c,b-1,+a)};
+const rows=[
+ ['Примеров Игорь Петрович','ООО «Альфа-Лог», директор','08.08.2025','08.08.2026',null,14,'dead'],
+ ['ООО «Ромашка»','Широков Денис Олегович','16.03.2027','16.03.2028',null,14,'ok'],
+ ['Сидорова Анна Павловна','ООО «Ромашка-Электро»','19.06.2023','19.06.2024','28.04.2038',9,'dead',1],
+ ['Котова Вера Ильинична','ИП','13.01.2026','13.01.2027',null,14,'soon'],
+ ['ООО «Звезда Плюс»','Белова Ирина Петровна','25.12.2025','25.12.2026',null,12,'soon',1],
+ ['Лебедев Глеб Романович','ООО «Северный порт»','21.01.2026','21.01.2027',null,14,'ok',1],
+ ['Лебедев Глеб Романович','ООО «Северный порт»','29.01.2025','29.01.2026',null,3,'dead'],
+ ['Гусева Марина Львовна','ИП','24.12.2025','24.12.2026',null,14,'soon'],
+ ['ООО «Глобус»','Морозова Юлия Андреевна','24.07.2025','24.07.2026',null,6,'dead'],
+ ['Зайцева Полина Игоревна','ООО «Орбита»','06.03.2026','06.03.2027',null,14,'ok'],
+ ['Орлов Степан Ильич','ООО «Вектор»','29.03.2023','29.03.2024',null,0,'dead'],
+ ['Петренко Дарья Олеговна','ИП','14.05.2024','14.05.2025',null,0,'gray'],
+];
+const col={ok:'var(--ok)',soon:'var(--soon)',dead:'var(--dead)',gray:'var(--gray)'};
+const list=document.getElementById('list');
+let yrs='';for(let y=2023;y<=2028;y++){yrs+=`<div class="yrl" style="left:${pct(new Date(y,6,1))}%">${y}</div>`}
+list.innerHTML=`<div class="row head"><span></span><span>Владелец</span><div class="track" style="height:34px">${yrs}<div class="today-l" style="left:${pct(NOW)}%">сегодня</div></div><span>Ключ до</span><span style="text-align:right">Польз.</span></div>`;
+rows.forEach((r,i)=>{
+  const [name,org,from,to,certTo,users,st,sel]=r;
+  const a=pct(D(from)),b=pct(D(to));
+  let grid='';for(let y=2024;y<=2028;y++)grid+=`<div class="yr" style="left:${pct(new Date(y,0,1))}%"></div>`;
+  const ghost=certTo?`<div class="ghost" style="left:${b}%;width:${100-b}%"></div>`:'';
+  const left=Math.round((D(to)-NOW)/864e5);
+  const note=st==='dead'?'истёк':st==='gray'?'неполный':left<=30?`через ${left} дн.`:'';
+  list.insertAdjacentHTML('beforeend',`<div class="row${sel||i===2?' sel':''}"><div class="cb"></div><div class="who"><b>${name}</b><span>${org}</span></div><div class="track">${grid}${ghost}<div class="today" style="left:${pct(NOW)}%"></div><div class="bar" style="left:${a}%;width:${b-a}%;background:${col[st]}"></div></div><div class="date" style="color:${st==='ok'?'var(--ink)':col[st]}">${to}<small>${note}</small></div><div class="users">${users} / 14</div></div>`);
+});
+</script>
+</body>
+</html>
