@@ -16,7 +16,7 @@ fn mk(root: &Path, folder: &str, name: &str, cert: Option<&[u8]>, complete: bool
         if !complete && f == "primary2.key" { continue; }
         fs::write(d.join(f), b"x").unwrap();
     }
-    fs::write(d.join("name.key"), encode_name_key(name)).unwrap();
+    fs::write(d.join("name.key"), encode_name_key(name).unwrap()).unwrap();
     let mut h = vec![1u8; 10];
     if let Some(c) = cert { h.extend(c); }
     fs::write(d.join("header.key"), h).unwrap();
@@ -32,11 +32,11 @@ fn cont(cert: Option<&[u8]>, complete: bool) -> Container {
 #[test]
 fn name_key_roundtrip() {
     for n in ["a", "Ivanov-2024", &"b".repeat(150), &"c".repeat(255)] {
-        let e = encode_name_key(n);
+        let e = encode_name_key(n).unwrap();
         assert_eq!(e[0], 0x30);
         assert_eq!(read_name_key(&e).as_deref(), Some(n));
     }
-    assert_eq!(&encode_name_key(&"b".repeat(150))[..3], &[0x30, 0x81, 0x99]);
+    assert_eq!(&encode_name_key(&"b".repeat(150)).unwrap()[..3], &[0x30, 0x81, 0x99]);
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn scan_finds_containers_and_skips_rcf() {
     mk(t.path(), "two", "beta", None, false);
     mk(t.path(), "_RCF", "skipme", None, true);
     fs::create_dir(t.path().join("empty")).unwrap();
-    let mut cs = scan(t.path());
+    let mut cs = scan(t.path()).unwrap();
     cs.sort_by(|a, b| a.folder.cmp(&b.folder));
     assert_eq!(cs.len(), 2);
     assert_eq!((cs[0].folder.as_str(), cs[0].name.as_str(), cs[0].complete), ("one", "alpha", true));
@@ -75,7 +75,7 @@ fn cert_from_header_and_cer_fallback() {
     mk(t.path(), "in_header", "a", Some(&der), true);
     mk(t.path(), "cer", "b", None, true);
     fs::write(t.path().join("cer").join("cert_exchange.cer"), &der).unwrap();
-    let cs = scan(t.path());
+    let cs = scan(t.path()).unwrap();
     let h = cs.iter().find(|c| c.folder == "in_header").unwrap();
     assert!(h.cert.is_some() && !h.cert_from_cer);
     let c = cs.iter().find(|c| c.folder == "cer").unwrap();
@@ -94,7 +94,7 @@ fn cer_pem_and_ambiguity() {
     mk(t.path(), "two", "b", None, true);
     fs::write(t.path().join("two").join("a.cer"), &other).unwrap();
     fs::write(t.path().join("two").join("b.cer"), &other).unwrap();
-    let cs = scan(t.path());
+    let cs = scan(t.path()).unwrap();
     assert!(cs.iter().find(|c| c.folder == "pem").unwrap().cert.is_some());
     assert!(cs.iter().find(|c| c.folder == "two").unwrap().cert.is_none()); // нет cert_exchange.cer, не единственный
 }
@@ -151,4 +151,35 @@ fn duplicates_and_primary() {
     let idx = &d[&cs[0].cert.as_ref().unwrap().thumbprint];
     assert_eq!(idx, &vec![0, 2, 3]);
     assert_eq!(primary_of(&cs, idx), 3); // полный раньше неполного, затем по имени
+}
+
+#[test]
+fn encode_limits_and_boundaries() {
+    assert!(encode_name_key("Иванов").is_none());
+    assert!(encode_name_key(&"a".repeat(256)).is_none());
+    assert_eq!(&encode_name_key(&"a".repeat(127)).unwrap()[..4], &[0x30, 0x81, 0x81, 0x16]); // inner 129 -> 81 81
+    assert_eq!(&encode_name_key(&"a".repeat(125)).unwrap()[..4], &[0x30, 0x7F, 0x16, 0x7D]); // outer 127 short
+    assert_eq!(&encode_name_key(&"a".repeat(128)).unwrap()[..6], &[0x30, 0x81, 0x83, 0x16, 0x81, 0x80]);
+    assert_eq!(&encode_name_key(&"a".repeat(255)).unwrap()[..7], &[0x30, 0x82, 0x01, 0x02, 0x16, 0x81, 0xFF]);
+}
+
+#[test]
+fn scan_errors_and_unreadable_name() {
+    let t = tempfile::tempdir().unwrap();
+    assert!(scan(&t.path().join("nope")).is_err());
+    let d = t.path().join("bad");
+    fs::create_dir(&d).unwrap();
+    fs::create_dir(d.join("name.key")).unwrap(); // есть, но не читается как файл
+    let cs = scan(t.path()).unwrap();
+    assert_eq!(cs.len(), 1);
+    assert_eq!(cs[0].name, "");
+}
+
+#[test]
+fn duplicates_ignore_cer_certs() {
+    let a = make_cert(Spec::default());
+    let mut cs = vec![cont(Some(&a), true), cont(Some(&a), true)];
+    assert_eq!(duplicates(&cs).len(), 1);
+    cs[1].cert_from_cer = true;
+    assert!(duplicates(&cs).is_empty());
 }

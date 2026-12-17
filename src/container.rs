@@ -15,8 +15,8 @@ pub struct Container {
 const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
 
 /// Только первый уровень; `_RCF` и папки без `name.key` пропускаются.
-pub fn scan(root: &Path) -> Vec<Container> {
-    let Ok(rd) = std::fs::read_dir(root) else { return vec![] };
+pub fn scan(root: &Path) -> std::io::Result<Vec<Container>> {
+    let rd = std::fs::read_dir(root)?;
     let mut out = vec![];
     for e in rd.flatten() {
         let dir = e.path();
@@ -24,8 +24,9 @@ pub fn scan(root: &Path) -> Vec<Container> {
         if !dir.is_dir() || folder.eq_ignore_ascii_case("_RCF") {
             continue;
         }
-        let Ok(nk) = std::fs::read(dir.join("name.key")) else { continue };
-        let name = read_name_key(&nk).unwrap_or_default();
+        if !dir.join("name.key").exists() { continue }
+        // нечитаемый name.key — контейнер остаётся в списке с пустым именем
+        let name = std::fs::read(dir.join("name.key")).ok().and_then(|b| read_name_key(&b)).unwrap_or_default();
         let complete = FILES.iter().all(|f| dir.join(f).is_file());
         let mut cert = std::fs::read(dir.join("header.key")).ok().and_then(|h| crate::cert::find_in_header(&h));
         let mut cert_from_cer = false;
@@ -35,7 +36,7 @@ pub fn scan(root: &Path) -> Vec<Container> {
         }
         out.push(Container { dir, folder, name, complete, cert, cert_from_cer });
     }
-    out
+    Ok(out)
 }
 
 /// shortcut: открытый ключ из header.key не разбираем, поэтому по ключу не сверяем;
@@ -89,7 +90,9 @@ pub fn read_name_key(bytes: &[u8]) -> Option<String> {
     Some(r.get(..l)?.iter().map(|&b| cp1251(b)).collect())
 }
 
-pub fn encode_name_key(name: &str) -> Vec<u8> {
+/// None, если имя не ASCII (иначе получится CP1251-кракозябра) или длиннее 255.
+pub fn encode_name_key(name: &str) -> Option<Vec<u8>> {
+    if !name.is_ascii() || name.len() > 255 { return None }
     fn len(n: usize) -> Vec<u8> {
         match n {
             0..=127 => vec![n as u8],
@@ -103,7 +106,7 @@ pub fn encode_name_key(name: &str) -> Vec<u8> {
     let mut out = vec![0x30];
     out.extend(len(inner.len()));
     out.extend(inner);
-    out
+    Some(out)
 }
 
 /// `K:\` -> `\\.\FAT12_K\name`; путь не с буквой диска (tempdir) даёт букву `_`.
@@ -119,7 +122,8 @@ pub fn reader_fqcn(root: &Path, name: &str) -> String {
 pub fn duplicates(cs: &[Container]) -> HashMap<[u8; 20], Vec<usize>> {
     let mut m: HashMap<[u8; 20], Vec<usize>> = HashMap::new();
     for (i, c) in cs.iter().enumerate() {
-        if let Some(ci) = &c.cert {
+        // сертификат из .cer с ключом не сверен — в дубликаты не берём
+        if let (Some(ci), false) = (&c.cert, c.cert_from_cer) {
             m.entry(ci.thumbprint).or_default().push(i);
         }
     }
@@ -129,5 +133,5 @@ pub fn duplicates(cs: &[Container]) -> HashMap<[u8; 20], Vec<usize>> {
 
 /// Полный раньше неполного, затем по имени.
 pub fn primary_of(cs: &[Container], idx: &[usize]) -> usize {
-    *idx.iter().min_by_key(|&&i| (!cs[i].complete, cs[i].name.as_str())).expect("idx не пуст")
+    *idx.iter().min_by_key(|&&i| (!cs[i].complete, cs[i].name.as_str(), cs[i].folder.as_str())).expect("idx не пуст")
 }
