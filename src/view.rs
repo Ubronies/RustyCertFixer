@@ -41,7 +41,8 @@ pub fn status_color(s: Status) -> u32 {
 /// Цвет даты «Ключ до»: у действующих — чернила, у остальных — цвет статуса.
 pub fn date_color(s: Status) -> u32 { if s == Status::Valid { 0x14213D } else { status_color(s) } }
 
-pub fn date(t: OffsetDateTime) -> String { format!("{:02}.{:02}.{}", t.day(), t.month() as u8, t.year()) }
+/// Дата по UTC+3 (см. `naming::msk`).
+pub fn date(t: OffsetDateTime) -> String { let t = crate::naming::msk(t); format!("{:02}.{:02}.{}", t.day(), t.month() as u8, t.year()) }
 
 /// Подпись под датой «Ключ до».
 pub fn row_note(s: Status, expires: OffsetDateTime, now: OffsetDateTime) -> String {
@@ -204,6 +205,19 @@ pub fn scope_indices(w: &World, s: &Scope) -> Vec<usize> {
         Scope::Checked(v) | Scope::Shown(v) => v.clone(),
         Scope::One(i) => vec![*i],
         Scope::All => (0..w.containers.len()).collect(),
+    }
+}
+
+/// Та же область на перечитанном снимке: строки ищутся по папке, пропавшая выпадает (одна пропавшая — пустая область).
+pub fn rescope(old: &World, new: &World, s: &Scope) -> Scope {
+    let map = |v: &[usize]| -> Vec<usize> {
+        v.iter().filter_map(|&i| old.containers.get(i)).filter_map(|c| new.containers.iter().position(|n| n.dir == c.dir)).collect()
+    };
+    match s {
+        Scope::Checked(v) => Scope::Checked(map(v)),
+        Scope::Shown(v) => Scope::Shown(map(v)),
+        Scope::One(i) => match map(&[*i])[..] { [j] => Scope::One(j), _ => Scope::Shown(vec![]) },
+        Scope::All => Scope::All,
     }
 }
 

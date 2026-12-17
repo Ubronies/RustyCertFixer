@@ -19,6 +19,9 @@ use time::OffsetDateTime;
 
 const ROOT: &str = r"K:\";
 const AUTO_BUSY: &str = "Идёт автоматическая обработка, попробуйте позже";
+const LOAD_BUSY: &str = "Идёт автоматическая обработка, данные обновятся позже";
+const STALE: &str = "Данные изменились, пока ждали — проверьте и запустите снова";
+const RENAME_INCOMPLETE: &str = "Имена не приводятся: не все хранилища прочитаны — привязки могли бы сломаться";
 
 /// Мьютекс авторежима для меняющей работы; Err — текст для строки внизу.
 fn lock() -> Result<rcf::auto::AutoLock, String> {
@@ -52,8 +55,12 @@ fn spawn_update(ui: &MainWindow) {
 }
 
 /// Что ждёт «Выполнить» в окне подтверждения.
+/// План действия по снимку и «Привести имена» к нему.
+type MakePlan = fn(&World, &[Action]) -> Vec<Action>;
+
 enum Pending {
-    Exec { action: &'static str, label: &'static str, plan: Vec<Action> },
+    /// `make`, `scope`, `base` — чтобы перед выполнением собрать тот же план по свежему снимку и сверить с `plan`
+    Exec { action: &'static str, label: &'static str, plan: Vec<Action>, make: MakePlan, scope: view::Scope, base: Arc<World> },
     /// `tmp` удаляет распакованное, когда Pending выброшен (отмена, замена, закрытие окна) или импорт закончен
     Import { items: Vec<ImportItem>, tmp: TmpDir },
     Token { list: Vec<TokenContainer> },
@@ -252,11 +259,20 @@ fn spawn<R: Send + 'static>(ui: &MainWindow, busy: &str, mutating: bool, job: im
 
 type Loaded = Result<(World, Vec<Action>), LoadError>;
 
-/// Снимок системы и план имён к нему (для превью в карточке).
-fn load() -> Loaded {
+/// Снимок системы и план имён к нему (для превью в карточке). Мьютекс авторежима держит вызывающий.
+fn load_unlocked() -> Loaded {
     let w = rcf::world::load_world(Path::new(ROOT), now(), false, &mut log)?;
     let plan = ops::plan_rename(&w, &mut log);
     Ok((w, plan))
+}
+
+/// Чтение под мьютексом авторежима: кусты профилей не грузим, пока он работает. Занят — старый вид остаётся.
+fn load() -> Loaded {
+    let _lock = rcf::auto::auto_lock(30_000).map_err(|e| LoadError::Other(match e {
+        rcf::auto::LockError::Busy => LOAD_BUSY.to_string(),
+        rcf::auto::LockError::Other(e) => format!("Мьютекс авторежима недоступен ({e}): данные не прочитаны"),
+    }))?;
+    load_unlocked()
 }
 
 fn apply_load(ui: &MainWindow, r: Loaded) {
@@ -283,20 +299,25 @@ fn apply_load(ui: &MainWindow, r: Loaded) {
     };
     refresh(ui);
     match err {
-        Some(e) => show(ui, &e, true),
+        Some(e) => show(ui, &e, e != LOAD_BUSY),
         None => show(ui, rcf::applog::recent(1).last().map_or("", |l| l.as_str()), false),
     }
 }
 
 fn start_load(ui: &MainWindow) { spawn(ui, "Читаю диск K и хранилища пользователей…", false, load, apply_load); }
 
-/// Меняющая работа: мьютекс авторежима берётся и отпускается в этом же потоке, после работы снимок перечитывается.
-fn mutate(ui: &MainWindow, busy: &str, job: impl FnOnce(&World) -> Result<String, String> + Send + 'static) {
-    let Some(w) = with(|s| s.world.clone()) else { return };
+/// Меняющая работа: мьютекс авторежима берётся и отпускается в этом же потоке. Пока ждали мьютекс, авторежим
+/// мог всё поменять, поэтому `job` получает перечитанный снимок и план имён к нему; None от `job` — данные
+/// изменились, ничего не делалось. После работы снимок перечитывается.
+fn mutate(ui: &MainWindow, busy: &str, job: impl FnOnce(&World, &[Action]) -> Option<Result<String, String>> + Send + 'static) {
+    if with(|s| s.world.is_none()) { return; }
     spawn(ui, busy, true, move || {
         let lock = match lock() { Ok(l) => l, Err(e) => return (Err(e), None) };
-        let r = job(&w);
-        let reloaded = load();
+        let (w, rp) = match load_unlocked() { Ok(f) => f, Err(e) => return (Err(e.to_string()), Some(Err(e))) };
+        let (r, reloaded) = match job(&w, &rp) {
+            None => (Err(STALE.to_string()), Ok((w, rp))),
+            Some(r) => (r, load_unlocked()),
+        };
         drop(lock);
         (r, Some(reloaded))
     }, |ui, (r, reloaded)| {
@@ -329,20 +350,26 @@ fn confirm(ui: &MainWindow, title: &str, body: &str, warn: &str, zip: &str, choi
 fn drop_off_thread(p: Pending) { std::thread::spawn(move || drop(p)); }
 
 /// План действия, сужённый до выбранных строк, — в подтверждение.
-fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, plan: impl FnOnce(&World, &[Action]) -> Vec<Action>, only: Option<usize>, empty: &str) {
-    let Some((w, plan, area)) = with(|s| {
+fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, make: MakePlan, only: Option<usize>, empty: &str) {
+    let Some((w, plan, sc, area)) = with(|s| {
         let w = s.world.clone()?;
         let sc = only.map_or_else(|| scope(s), view::Scope::One);
-        let p = view::for_scope(&w, plan(&w, &s.rename_plan), &sc);
-        Some((w.clone(), p, view::scope_line(&w, &sc)))
+        let p = view::for_scope(&w, make(&w, &s.rename_plan), &sc);
+        let area = view::scope_line(&w, &sc);
+        Some((w, p, sc, area))
     }) else { return };
+    if action == "rename" && !w.incomplete.is_empty() {
+        return confirm(ui, label, &area, &format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", ")),
+            "", vec![], "", Pending::Info { _tmp: None });
+    }
     if plan.is_empty() { return show(ui, &format!("{empty}. {area}"), false); }
     let warn = if action.starts_with("delete") && !w.incomplete.is_empty() {
         format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", "))
     } else { String::new() };
     let n = plan.len();
     confirm(ui, &format!("{label}: {}", view::plural(n, "действие", "действия", "действий")),
-        &format!("{area}\n\n{}", ops::describe(&w, &plan)), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить", Pending::Exec { action, label, plan });
+        &format!("{area}\n\n{}", ops::describe(&w, &plan)), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить",
+        Pending::Exec { action, label, plan, make, scope: sc, base: w.clone() });
 }
 
 fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
@@ -408,12 +435,12 @@ fn wire_actions(ui: &MainWindow) {
     ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить всем", |w, _| ops::plan_install(w, None), None,
         "Все действующие сертификаты уже установлены"));
     let weak = ui.as_weak();
-    ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие", |w, _| ops::plan_delete_expired(w), None,
+    ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие", |w, _| ops::plan_delete_expired(w, &mut log), None,
         "Истёкших среди выбранных нет"));
     let weak = ui.as_weak();
     ui.on_delete_one(move || {
         let Some(cur) = with(|s| s.current) else { return };
-        ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w), Some(cur),
+        ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w, &mut log), Some(cur),
             "Удалять нечего: удаляются только истёкшие ключи с сертификатом в контейнере");
     });
 
@@ -529,20 +556,26 @@ fn wire_actions(ui: &MainWindow) {
         let Some(p) = with(|s| s.pending.take()) else { return };
         if with(|s| s.demo) { return drop_off_thread(p); }
         match p {
-            Pending::Exec { action, label, plan } => mutate(&ui, &format!("{label}…"), move |w| {
-                ops::execute(w, &plan, action, &mut log).map(|z| format!("Готово, копия: {}", z.display()))
+            Pending::Exec { action, label, plan, make, scope, base } => mutate(&ui, &format!("{label}…"), move |w, rp| {
+                if action == "rename" && !w.incomplete.is_empty() { return Some(Err(RENAME_INCOMPLETE.into())); }
+                let fresh = view::for_scope(w, make(w, rp), &view::rescope(&base, w, &scope));
+                if fresh != plan { return None; }
+                Some(ops::execute(w, &fresh, action, &mut log).map(|z| format!("Готово, копия: {}", z.display())))
             }),
-            Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w| {
-                let r = archive::import(w, &items, &mut log);
-                drop(tmp);
-                r.map(|z| format!("Готово, копия: {}", z.display()))
+            Pending::Import { items, tmp } => mutate(&ui, "Добавляю ключи…", move |w, _| {
+                let _tmp = tmp; // распакованное удаляется, как только импорт закончен
+                let srcs: Vec<PathBuf> = items.iter().map(|i| i.src.clone()).collect();
+                let key = |v: &[ImportItem]| v.iter().map(|i| (i.src.clone(), i.cert.thumbprint, i.complete)).collect::<Vec<_>>();
+                let fresh = archive::plan_import(w, &srcs).0;
+                if key(&fresh) != key(&items) { return None; }
+                Some(archive::import(w, &fresh, &mut log).map(|z| format!("Готово, копия: {}", z.display())))
             }),
             Pending::Token { list } => {
                 let Some(src) = list.into_iter().nth(choice) else {
                     return confirm(&ui, "Ключ не выбран", "Выбранного ключа нет в списке. Нажмите «Добавить с токена…» ещё раз.",
                         "", "", vec![], "", Pending::Info { _tmp: None });
                 };
-                mutate(&ui, "Копирую с токена: следуйте окнам КриптоПро…", move |w| copy_from_token(w, &src));
+                mutate(&ui, "Копирую с токена: следуйте окнам КриптоПро…", move |w, _| Some(copy_from_token(w, &src)));
             }
             p @ Pending::Info { .. } => drop_off_thread(p),
         }

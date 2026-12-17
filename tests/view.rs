@@ -200,7 +200,7 @@ fn plan_filtered_to_selection() {
     ], vec![]);
     let link = |c: &CertInfo, n: &str| stored_at(c, &reader_fqcn(r, n));
     let w = World { stores: vec![("S-1".into(), vec![link(&e1, "e1-name"), link(&e2, "e2-name")])], ..w };
-    let plan = plan_delete_expired(&w);
+    let plan = plan_delete_expired(&w, &mut |_| {});
     assert_eq!(plan.len(), 4, "{plan:?}");
     let only1 = for_scope(&w, plan.clone(), &Scope::Checked(vec![0]));
     assert_eq!(only1, vec![
@@ -311,4 +311,32 @@ fn small_texts() {
     assert_eq!(thumb_hex(&[0xAB; 20]), "AB".repeat(20));
     assert_eq!(backup_hint(Path::new(r"K:\"), "rename"), r"K:\_RCF\backup\<дата>_<время>_rename.zip");
     assert_eq!(revocation_text(Some(&Revocation::Unknown("нет корня".into()))), "не проверен: нет корня");
+}
+
+#[test]
+fn rescope_follows_folders_after_reload() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let c = |f: &str| cont(r, f, None, true, false);
+    let old = world(r, vec![c("a"), c("b"), c("c")], vec![]);
+    let new = world(r, vec![c("c"), c("a")], vec![]); // b пропала, порядок другой
+    assert_eq!(rescope(&old, &new, &Scope::Checked(vec![0, 1])), Scope::Checked(vec![1]));
+    assert_eq!(rescope(&old, &new, &Scope::Shown(vec![2, 0])), Scope::Shown(vec![0, 1]));
+    assert_eq!(rescope(&old, &new, &Scope::One(2)), Scope::One(0));
+    assert_eq!(rescope(&old, &new, &Scope::One(1)), Scope::Shown(vec![]), "пропавшая строка — пустая область");
+    assert_eq!(rescope(&old, &new, &Scope::All), Scope::All);
+}
+
+#[test]
+fn fresh_plan_differs_after_change() {
+    // что сверяет окно перед выполнением: план по свежему снимку той же области
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let exp = cert(datetime!(2025-01-01 0:00 UTC), None, 1);
+    let old = world(r, vec![cont(r, "e1", Some(exp.clone()), true, false)], vec![]);
+    let confirmed = for_scope(&old, plan_delete_expired(&old, &mut |_| {}), &Scope::One(0));
+    let same = world(r, vec![cont(r, "e1", Some(exp), true, false)], vec![]);
+    assert_eq!(for_scope(&same, plan_delete_expired(&same, &mut |_| {}), &rescope(&old, &same, &Scope::One(0))), confirmed);
+    let renewed = world(r, vec![cont(r, "e1", Some(cert(datetime!(2028-01-01 0:00 UTC), None, 2)), true, false)], vec![]);
+    assert_ne!(for_scope(&renewed, plan_delete_expired(&renewed, &mut |_| {}), &rescope(&old, &renewed, &Scope::One(0))), confirmed);
 }
