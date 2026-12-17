@@ -22,6 +22,7 @@ struct K {
     thumb: u8,
     complete: bool,
     from_cer: bool,
+    /// 0 — не стоит на ПК; иначе стоит, а у истёкших столько профилей ещё хранят копию
     users: usize,
 }
 
@@ -82,15 +83,19 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
     }).collect();
     containers.push(Container { dir: root.join("broken01"), folder: "broken01".into(), name: "broken".into(), complete: true, cert: None, cert_from_cer: false });
 
+    // `users > 0` — стоит в «Локальном компьютере»; у истёкших ещё и остатки в профилях (от прошлых версий)
     let mut stores: Vec<(String, Vec<StoredCert>)> = (0..USERS.len()).map(|p| (sid(p), vec![])).collect();
+    stores.push((LOCAL_MACHINE.into(), vec![]));
+    let lm = stores.len() - 1;
     for (k, c) in keys().iter().zip(&containers) {
-        for (_, certs) in stores.iter_mut().take(k.users) {
-            if certs.iter().any(|s| s.cert.thumbprint == [k.thumb; 20]) { continue; }
-            let prov = ProvInfo { container: format!(r"\\.\FAT12_K\{}", k.name), prov_name: "Crypto-Pro".into(), prov_type: 80, key_spec: 1 };
-            certs.push(StoredCert { cert: c.cert.clone().unwrap(), prov: Some(prov) });
+        let stored = || StoredCert { cert: c.cert.clone().unwrap(), prov: Some(ProvInfo {
+            container: format!(r"\\.\FAT12_K\{}", k.name), prov_name: "Crypto-Pro".into(), prov_type: 80, key_spec: 1 }) };
+        if k.users > 0 && !stores[lm].1.iter().any(|s| s.cert.thumbprint == [k.thumb; 20]) { stores[lm].1.push(stored()); }
+        if k.key_to.unwrap_or(k.to) >= 0 { continue; }
+        for (_, certs) in stores.iter_mut().take(k.users.min(USERS.len())) {
+            if !certs.iter().any(|s| s.cert.thumbprint == [k.thumb; 20]) { certs.push(stored()); }
         }
     }
-    stores.push((LOCAL_MACHINE.into(), vec![]));
     let profiles = USERS.iter().enumerate()
         .map(|(i, u)| rcf::profiles::Profile { sid: sid(i), path: PathBuf::from(format!(r"C:\Users\{u}")) }).collect();
     let mut cache = RevCache::new();

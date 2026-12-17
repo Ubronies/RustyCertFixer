@@ -273,7 +273,7 @@ fn import_copies_names_and_installs() {
     let d = der(VALID);
     let c = mk(&src, "weird name", &d, true);
     fs::write(c.join("a.backup"), b"bk").unwrap();
-    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
+    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![]), ("LocalMachine", vec![])]);
     let (items, _) = plan_import(&w, std::slice::from_ref(&c));
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     let mut log = vec![];
@@ -290,7 +290,7 @@ fn import_copies_names_and_installs() {
     assert!(cs[0].dir.join("a.backup").exists());
     assert_eq!(fs::read(c.join("name.key")).unwrap(), encode_name_key("recv").unwrap(), "источник не тронут");
     // установлено
-    assert_eq!(eff.calls.iter().filter(|c| c.starts_with("add S-1-5-21-1-1-1-1001")).count(), 1, "{:?}", eff.calls);
+    assert_eq!(eff.calls.iter().filter(|c| c.starts_with("add LocalMachine")).count(), 1, "{:?}", eff.calls);
     // tmp пуст
     let tmp = root.join("_RCF/tmp");
     assert!(!tmp.exists() || fs::read_dir(&tmp).unwrap().count() == 0);
@@ -302,7 +302,7 @@ fn import_backs_up_sources_even_when_nothing_to_install() {
     let (src, root) = (t.path().join("src"), t.path().join("K"));
     fs::create_dir_all(&root).unwrap();
     let c = mk(&src, "k", &der(VALID), true);
-    let w = world(&root, vec![]); // нет профилей — ставить некуда
+    let w = world(&root, vec![]); // хранилище компьютера не прочитано — ставить некуда
     let (items, _) = plan_import(&w, &[c]);
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     let zip = import_with(&w, &items, &mut |_| {}, &mut eff).unwrap();
@@ -373,7 +373,7 @@ fn install_failure_reports_zip_and_count() {
     let (src, root) = (t.path().join("src"), t.path().join("K"));
     fs::create_dir_all(&root).unwrap();
     let c = mk(&src, "k", &der(VALID), true);
-    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
+    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![]), ("LocalMachine", vec![])]);
     let (items, _) = plan_import(&w, &[c]);
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: true };
     let mut log = vec![];
@@ -420,7 +420,7 @@ fn preexisting_valid_container_is_not_installed() {
     let (src, root) = (t.path().join("src"), t.path().join("K"));
     mk(&root, "old.000", &der(VALID), true); // уже на K, не установлен, не импортируется
     let c = mk(&src, "k", &der(VALID), true);
-    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![])]);
+    let w = world(&root, vec![("S-1-5-21-1-1-1-1001", vec![]), ("LocalMachine", vec![])]);
     let (items, _) = plan_import(&w, &[c]);
     let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
     import_with(&w, &items, &mut |_| {}, &mut eff).unwrap();

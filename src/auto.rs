@@ -1,13 +1,11 @@
-//! Авторежим из Планировщика: `--auto` (ежедневно) и `--auto-logon` (при входе).
+//! Авторежим из Планировщика: `--auto` (ежедневно). Задачи при входе нет: сертификаты стоят в
+//! «Локальном компьютере» и видны всем пользователям сразу.
 use crate::ops::{Action, Effects, World, execute_with, plan_delete_expired, plan_install, plan_rename};
 use crate::settings::Settings;
 use crate::status::{Status, status};
 use crate::world::LoadError;
 use std::collections::HashSet;
 use std::path::Path;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoTrigger { Daily, Logon }
 
 type Load<'a> = &'a mut dyn FnMut() -> Result<World, crate::world::LoadError>;
 
@@ -58,7 +56,7 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
     if w.k_volume.is_none() {
         log("Установка пропущена: том диска K не определён");
     } else {
-        ok &= apply(&w, plan_install(&w, None), "install", eff, log);
+        ok &= apply(&w, plan_install(&w), "install", eff, log);
     }
     // отозванные только отмечаются: проверку может обмануть кэш CRL
     let mut seen = HashSet::new();
@@ -79,20 +77,6 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
         }
     }
     done("ежедневно", ok, log)
-}
-
-/// Установка недостающего каждому загруженному профилю (`load` даёт только их).
-pub fn run_logon_with(load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&str)) -> i32 {
-    let w = match get(load, true, log) { Ok(w) => w, Err(rc) => return rc };
-    let mut ok = true;
-    if w.k_volume.is_none() {
-        log("Установка пропущена: том диска K не определён");
-    } else {
-        for p in &w.profiles {
-            ok &= apply(&w, plan_install(&w, Some(&p.sid)), "install", eff, log);
-        }
-    }
-    done("вход", ok, log)
 }
 
 /// Владение мьютексом `Global\RCF_auto`: авторежим и ручные действия окна не идут одновременно.
@@ -148,20 +132,19 @@ pub fn auto_lock(wait_ms: u32) -> Result<AutoLock, LockError> {
     }
 }
 
-/// Точка входа `--auto` / `--auto-logon`: мьютекс, настоящая система, журнал. Паника — в журнал, код 1.
-pub fn run_auto(trigger: AutoTrigger) -> i32 {
-    std::panic::catch_unwind(|| run_auto_inner(trigger)).unwrap_or_else(|p| {
+/// Точка входа `--auto`: мьютекс, настоящая система, журнал. Паника — в журнал, код 1.
+pub fn run_auto() -> i32 {
+    std::panic::catch_unwind(run_auto_inner).unwrap_or_else(|p| {
         let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
         crate::applog::log(&format!("Авторежим: внутренняя ошибка, работа прервана: {msg}"));
         1
     })
 }
 
-fn run_auto_inner(trigger: AutoTrigger) -> i32 {
+fn run_auto_inner() -> i32 {
     let log = &mut |l: &str| crate::applog::log(l);
-    // вход не теряем: ждём до 10 минут; ежедневный при занятом мьютексе пропускается
-    let wait = if trigger == AutoTrigger::Logon { 600_000 } else { 0 };
-    let _lock = match auto_lock(wait) {
+    // при занятом мьютексе запуск пропускается: следующий — через сутки
+    let _lock = match auto_lock(0) {
         Ok(l) => l,
         Err(LockError::Busy) => {
             log("Авторежим: другой запуск RCF ещё идёт, этот пропущен");
@@ -179,12 +162,8 @@ fn run_auto_inner(trigger: AutoTrigger) -> i32 {
     }
     let root = Path::new(r"K:\");
     let now = || time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    let loaded_only = trigger == AutoTrigger::Logon;
-    let mut load = || crate::world::load_world(root, now(), loaded_only, &mut |l| crate::applog::log(l));
+    let mut load = || crate::world::load_world(root, now(), &mut |l| crate::applog::log(l));
     let mut eff = crate::ops::RealEffects::new();
-    match trigger {
-        AutoTrigger::Daily => run_daily_with(&s, &mut load, &mut eff, log,
-            &mut |der| crate::revoke::check(der, 15000) == crate::revoke::Revocation::Revoked),
-        AutoTrigger::Logon => run_logon_with(&mut load, &mut eff, log),
-    }
+    run_daily_with(&s, &mut load, &mut eff, log,
+        &mut |der| crate::revoke::check(der, 15000) == crate::revoke::Revocation::Revoked)
 }

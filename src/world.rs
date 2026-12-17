@@ -2,7 +2,6 @@
 //! Общий для окна и авторежима; трогает настоящую систему, поэтому без модульных тестов.
 use crate::ops::{LOCAL_MACHINE, World, volume_of};
 use crate::store::{StoreLoc, unique_name};
-use crate::winsys::reg_open;
 use std::path::Path;
 use time::OffsetDateTime;
 
@@ -18,11 +17,9 @@ impl std::fmt::Display for LoadError {
         match self { LoadError::NoK => f.write_str("диска K нет"), LoadError::Other(e) => f.write_str(e) }
     }
 }
-use windows_sys::Win32::System::Registry::{HKEY_USERS, KEY_READ};
 
-/// `loaded_only` — только профили, чей куст уже загружен в `HKU` (кто сейчас в системе).
 /// Пропущенный профиль или нечитаемое хранилище компьютера не прерывают чтение, а попадают в `incomplete`.
-pub fn load_world(root: &Path, now: OffsetDateTime, loaded_only: bool, log: &mut dyn FnMut(&str)) -> Result<World, LoadError> {
+pub fn load_world(root: &Path, now: OffsetDateTime, log: &mut dyn FnMut(&str)) -> Result<World, LoadError> {
     for l in crate::profiles::sweep_leftovers() { log(&format!("Куст HKU\\{l} после прошлого сбоя не выгружен")); }
     let containers = match crate::container::scan(root) {
         Ok(c) => c,
@@ -30,9 +27,6 @@ pub fn load_world(root: &Path, now: OffsetDateTime, loaded_only: bool, log: &mut
         Err(e) => return Err(LoadError::Other(format!("Диск {} не прочитан: {e}", root.display()))),
     };
     let mut profiles = crate::profiles::list();
-    if loaded_only {
-        profiles.retain(|p| reg_open(HKEY_USERS, &p.sid, KEY_READ).is_ok());
-    }
     let (mut stores, mut incomplete) = (vec![], vec![]);
     profiles.retain(|p| match crate::profiles::with_hive(p, |h, _| crate::store::list(&StoreLoc::UserHive(h))) {
         Ok(Ok(v)) => { stores.push((p.sid.clone(), v)); true }

@@ -231,11 +231,42 @@ fn install_uses_primary_of_duplicates() {
         cont(r, "done", "done", Some(cert(VALID, 5)), true, false),
         cont(r, "tok", "tok", Some(cert(VALID, 6)), true, false),
     ], vec![
-        (S1, vec![stored(cert(VALID, 5), &uniq("done")), stored(cert(VALID, 6), r"\\.\Aktiv Rutoken lite 0\x")]),
-        (S2, vec![stored(cert(VALID, 5), &reader_fqcn(r, "done")), stored(cert(VALID, 6), r"\\.\HDIMAGE\y")]),
-        ("LocalMachine", vec![]),
+        (S1, vec![]),
+        (LOCAL_MACHINE, vec![stored(cert(VALID, 5), &uniq("done")), stored(cert(VALID, 6), r"\\.\Aktiv Rutoken lite 0\x")]),
     ]);
-    assert_eq!(plan_install(&w, None), vec![Action::Install { profile_sid: None, thumb: [1; 20], fqcn: reader_fqcn(r, "a-name") }]);
+    assert_eq!(plan_install(&w), vec![Action::Install { thumb: [1; 20], fqcn: reader_fqcn(r, "a-name") }]);
+}
+
+#[test]
+fn install_only_into_local_machine() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let w = world(r, vec![
+        cont(r, "a.000", "a", Some(cert(VALID, 1)), true, false),
+        cont(r, "b.000", "b", Some(cert(VALID, 2)), true, false),
+    ], vec![
+        // в профилях уже стоит — не важно: ставим один раз на компьютер
+        (S1, vec![stored(cert(VALID, 1), &uniq("a.000"))]),
+        (S2, vec![]),
+        (LOCAL_MACHINE, vec![stored(cert(VALID, 2), &uniq("b.000"))]),
+    ]);
+    assert_eq!(plan_install(&w), vec![Action::Install { thumb: [1; 20], fqcn: reader_fqcn(r, "a") }]);
+    // хранилище компьютера не прочитано — не ставим вслепую
+    let unread = World { stores: w.stores.iter().filter(|(l, _)| l != LOCAL_MACHINE).cloned().collect(), ..w.clone() };
+    assert_eq!(plan_install(&unread), vec![]);
+}
+
+#[test]
+fn execute_install_adds_to_local_machine_only() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let der = make_cert(Spec::default());
+    let w = disk_world(r, &der, vec![(S1, vec![]), (S2, vec![]), (LOCAL_MACHINE, vec![])]);
+    let a = plan_install(&w);
+    assert_eq!(a.len(), 1, "{a:?}");
+    let mut fake = Fake::new(r);
+    execute_with(&w, &a, "install", &mut |_| {}, &mut fake).unwrap();
+    assert_eq!(fake.calls, vec![format!("export {LOCAL_MACHINE}"), format!("add {LOCAL_MACHINE} {}", uniq("abcd.000"))]);
 }
 
 fn disk_world(r: &Path, der: &[u8], stores: Vec<(&str, Vec<StoredCert>)>) -> World {
@@ -273,10 +304,10 @@ fn execute_aborts_when_backup_fails() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
     let der = make_cert(Spec::default());
-    let w = disk_world(r, &der, vec![(S1, vec![stored(parse_der(&der).unwrap(), &uniq("abcd.000"))]), (S2, vec![])]);
+    let w = disk_world(r, &der, vec![(S1, vec![stored(parse_der(&der).unwrap(), &uniq("abcd.000"))]), (LOCAL_MACHINE, vec![])]);
     fs::write(r.join("_RCF"), b"file, not dir").unwrap();
     let mut a = plan_rename(&w, &mut |_| {});
-    a.extend(plan_install(&w, None));
+    a.extend(plan_install(&w));
     assert_eq!(a.len(), 2, "{a:?}");
     let mut fake = Fake::new(r);
     assert!(execute_with(&w, &a, "names", &mut |_| {}, &mut fake).is_err());
@@ -364,7 +395,7 @@ fn describe_groups_by_certificate_for_people() {
         Action::DeleteStoreCert { loc: S2.into(), thumb: [0xAB; 20] },
         Action::DeleteDir { dir: r.join("x.000") },
         Action::Rename { dir: r.join("Lebedev2"), new_folder: "Lebe2-280316".into(), new_name: "Primerov_IP_do_16.03.2028".into(), old_name: "Lebedev копия".into() },
-        Action::Install { profile_sid: None, thumb: [1; 20], fqcn: "f".into() },
+        Action::Install { thumb: [1; 20], fqcn: "f".into() },
         Action::DeleteStoreCert { loc: "S-1-5-21-9-9-9-9999".into(), thumb: [0x5C; 20] }, // сирота: владельца не знаем
     ];
     let d = describe(&w, &a);
@@ -376,7 +407,7 @@ fn describe_groups_by_certificate_for_people() {
     assert!(groups[0].contains("   удалить сертификат из «Локального компьютера»"), "{d}");
     assert!(groups[0].contains(&format!("   удалить папку {}", r.join("x.000").display())), "{d}");
     assert!(groups[1].contains("   Lebedev2 → Lebe2-280316 (контейнер: Primerov_IP_do_16.03.2028)"), "{d}");
-    assert!(groups[1].contains("   установить всем (3 пользователя)"), "{d}");
+    assert!(groups[1].contains("   установить на компьютер (для всех пользователей)"), "{d}");
     // сирота: короткий хвост отпечатка; профиль без папки — SID
     assert!(groups[2].starts_with("Сертификат 5C5C5C5C…"), "{d}");
     assert!(groups[2].contains("у пользователя S-1-5-21-9-9-9-9999"), "{d}");
@@ -473,7 +504,7 @@ fn execute_refuses_ambiguous_name() {
     mk(r, "one.000", "same", &der);
     mk(r, "two.000", "same", &der);
     let w = world(r, scan(r).unwrap(), vec![(S1, vec![])]);
-    let a = vec![Action::Install { profile_sid: None, thumb: parse_der(&der).unwrap().thumbprint, fqcn: reader_fqcn(r, "same") }];
+    let a = vec![Action::Install { thumb: parse_der(&der).unwrap().thumbprint, fqcn: reader_fqcn(r, "same") }];
     let mut fake = Fake::new(r);
     assert!(execute_with(&w, &a, "install", &mut |_| {}, &mut fake).is_err());
     assert!(fake.mutations().is_empty());
@@ -581,11 +612,14 @@ fn execute_install_skips_foreign_copy() {
     let r = t.path();
     let der = make_cert(Spec::default());
     let ci = parse_der(&der).unwrap();
-    let w = disk_world(r, &der, vec![(S1, vec![stored(ci.clone(), r"\\.\Aktiv Rutoken lite 0\x")]), (S2, vec![])]);
-    let a = vec![Action::Install { profile_sid: None, thumb: ci.thumbprint, fqcn: reader_fqcn(r, "oldname") }];
+    let w = disk_world(r, &der, vec![(LOCAL_MACHINE, vec![stored(ci.clone(), r"\\.\Aktiv Rutoken lite 0\x")])]);
+    assert_eq!(plan_install(&w), vec![]);
+    let a = vec![Action::Install { thumb: ci.thumbprint, fqcn: reader_fqcn(r, "oldname") }];
     let mut fake = Fake::new(r);
-    execute_with(&w, &a, "install", &mut |_| {}, &mut fake).unwrap();
-    assert_eq!(fake.mutations(), vec![&format!("add {S2} {}", uniq("abcd.000"))]);
+    let mut log = vec![];
+    execute_with(&w, &a, "install", &mut |s| log.push(s.to_string()), &mut fake).unwrap();
+    assert!(fake.mutations().is_empty(), "{:?}", fake.calls);
+    assert!(log.iter().any(|l| l.contains("другом носителе")), "{log:?}");
 }
 
 #[test]
@@ -593,10 +627,10 @@ fn install_keeps_existing_registry_link() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
     let mut w = world(r, vec![cont(r, "k.000", "k", Some(cert(VALID, 1)), true, false)],
-        vec![(S1, vec![stored(cert(VALID, 1), r"\\.\REGISTRY\r1")])]);
-    assert_eq!(plan_install(&w, None).len(), 1); // контейнера в реестре уже нет — ставим на K
+        vec![(LOCAL_MACHINE, vec![stored(cert(VALID, 1), r"\\.\REGISTRY\r1")])]);
+    assert_eq!(plan_install(&w).len(), 1); // контейнера в реестре уже нет — ставим на K
     w.reg = vec![rcf::cpreg::RegContainer { key_path: r"HKLM\SOFTWARE\Crypto Pro\Settings\Keys\r1".into(), name: "r1".into(), cert: None }];
-    assert_eq!(plan_install(&w, None), vec![]);
+    assert_eq!(plan_install(&w), vec![]);
 }
 
 #[test]

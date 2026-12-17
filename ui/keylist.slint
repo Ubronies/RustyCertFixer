@@ -15,7 +15,7 @@ export struct KeyRow {
     ghost-end: float,
     until: string,
     note: string,
-    users: string,
+    on-pc: string,
     checked: bool,
 }
 
@@ -33,7 +33,7 @@ global Cols {
     out property <length> who: 250px;
     out property <length> track-margin: 14px;
     out property <length> date: 92px;
-    out property <length> users: 64px;
+    out property <length> on-pc: 64px;
 }
 
 component Track inherits Rectangle {
@@ -134,7 +134,7 @@ export component KeyList inherits Rectangle {
                     }
                 }
                 Text { width: Cols.date; text: "Ключ до"; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; }
-                Text { width: Cols.users; text: "Польз."; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
+                Text { width: Cols.on-pc; text: "На ПК"; color: Theme.ink-3; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
@@ -177,8 +177,8 @@ export component KeyList inherits Rectangle {
                         if r.note != "": Text { text: r.note; font-size: 11px; color: r.date-color; }
                     }
                     Text {
-                        width: Cols.users;
-                        text: r.users;
+                        width: Cols.on-pc;
+                        text: r.on-pc;
                         color: Theme.ink-2;
                         horizontal-alignment: right;
                         vertical-alignment: center;

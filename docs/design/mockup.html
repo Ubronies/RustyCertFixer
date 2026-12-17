@@ -114,8 +114,8 @@ dt{color:var(--ink-3)}dd{margin:0;font-variant-numeric:tabular-nums}
       <div class="arrow">↓</div>
       <div class="mono new">Romas-240619</div>
       <div class="sect">Установлен в «Личное»</div>
-      <div class="inst"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i class="no"></i><i class="no"></i><i class="no"></i><i class="no"></i><i class="no"></i></div>
-      <div style="color:var(--ink-2)">у 9 из 14 пользователей и в реестре КриптоПро у 2</div>
+      <div style="color:var(--ink-2)">Установлен на компьютере: да</div>
+      <div style="color:var(--ink-3)">Ещё в профилях: 9</div>
       <div style="display:flex;gap:8px;margin-top:18px">
         <button class="danger">Удалить отовсюду…</button>
         <button>Показать на K</button>
@@ -126,7 +126,7 @@ dt{color:var(--ink-3)}dd{margin:0;font-variant-numeric:tabular-nums}
   <div class="foot">
     <span class="sel">Выбрано 3</span>
     <button>Привести имена</button>
-    <button>Установить всем</button>
+    <button>Установить на ПК</button>
     <button>Проверить отзыв</button>
     <button class="danger">Удалить истёкшие…</button>
     <div class="log"><span class="dot"></span>03:00 — авторежим: 2 имени исправлены, 5 сертификатов установлены, копия K:\_RCF\backup\2026-12-17_030004_auto.zip</div>
@@ -154,7 +154,7 @@ const rows=[
 const col={ok:'var(--ok)',soon:'var(--soon)',dead:'var(--dead)',gray:'var(--gray)'};
 const list=document.getElementById('list');
 let yrs='';for(let y=2023;y<=2028;y++){yrs+=`<div class="yrl" style="left:${pct(new Date(y,6,1))}%">${y}</div>`}
-list.innerHTML=`<div class="row head"><span></span><span>Владелец</span><div class="track" style="height:34px">${yrs}<div class="today-l" style="left:${pct(NOW)}%">сегодня</div></div><span>Ключ до</span><span style="text-align:right">Польз.</span></div>`;
+list.innerHTML=`<div class="row head"><span></span><span>Владелец</span><div class="track" style="height:34px">${yrs}<div class="today-l" style="left:${pct(NOW)}%">сегодня</div></div><span>Ключ до</span><span style="text-align:right">На ПК</span></div>`;
 rows.forEach((r,i)=>{
   const [name,org,from,to,certTo,users,st,sel]=r;
   const a=pct(D(from)),b=pct(D(to));
@@ -162,7 +162,7 @@ rows.forEach((r,i)=>{
   const ghost=certTo?`<div class="ghost" style="left:${b}%;width:${100-b}%"></div>`:'';
   const left=Math.round((D(to)-NOW)/864e5);
   const note=st==='dead'?'истёк':st==='gray'?'неполный':left<=30?`через ${left} дн.`:'';
-  list.insertAdjacentHTML('beforeend',`<div class="row${sel||i===2?' sel':''}"><div class="cb"></div><div class="who"><b>${name}</b><span>${org}</span></div><div class="track">${grid}${ghost}<div class="today" style="left:${pct(NOW)}%"></div><div class="bar" style="left:${a}%;width:${b-a}%;background:${col[st]}"></div></div><div class="date" style="color:${st==='ok'?'var(--ink)':col[st]}">${to}<small>${note}</small></div><div class="users">${users} / 14</div></div>`);
+  list.insertAdjacentHTML('beforeend',`<div class="row${sel||i===2?' sel':''}"><div class="cb"></div><div class="who"><b>${name}</b><span>${org}</span></div><div class="track">${grid}${ghost}<div class="today" style="left:${pct(NOW)}%"></div><div class="bar" style="left:${a}%;width:${b-a}%;background:${col[st]}"></div></div><div class="date" style="color:${st==='ok'?'var(--ink)':col[st]}">${to}<small>${note}</small></div><div class="users">${users>0?"да":"нет"}</div></div>`);
 });
 </script>
 </body>

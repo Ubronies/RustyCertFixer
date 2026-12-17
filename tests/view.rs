@@ -122,7 +122,7 @@ fn hatched_tail_only_when_key_shorter() {
 }
 
 #[test]
-fn users_counts_profile_stores_only() {
+fn on_pc_and_leftovers_in_profiles() {
     let t = tempfile::tempdir().unwrap();
     let c1 = cert(datetime!(2028-01-01 0:00 UTC), None, 1);
     let c2 = cert(datetime!(2028-01-01 0:00 UTC), None, 2);
@@ -132,10 +132,11 @@ fn users_counts_profile_stores_only() {
         ("S-3", vec![]),
         (LOCAL_MACHINE, vec![stored(&c1)]),
     ]);
-    assert_eq!(installed(&w, &[1; 20]), (1, 3));
-    assert_eq!(installed(&w, &[2; 20]), (2, 3));
-    assert_eq!(installed(&w, &[9; 20]), (0, 3));
-    assert_eq!(users_text(2, 3), "2 / 3");
+    assert_eq!((on_pc(&w, &[1; 20]), in_profiles(&w, &[1; 20])), (Some(true), 1));
+    assert_eq!((on_pc(&w, &[2; 20]), in_profiles(&w, &[2; 20])), (Some(false), 2));
+    assert_eq!((on_pc_text(Some(true)), on_pc_text(Some(false)), on_pc_text(None)), ("да", "нет", "—"));
+    let unread = World { stores: w.stores.iter().filter(|(l, _)| l != LOCAL_MACHINE).cloned().collect(), ..w };
+    assert_eq!(on_pc(&unread, &[1; 20]), None);
 }
 
 #[test]
@@ -275,13 +276,14 @@ fn rows_and_details_from_world() {
         cont(r, "a", Some(short.clone()), true, false),
         cont(r, "b", Some(ok.clone()), true, true),
         cont(r, "c", None, false, false),
-    ], vec![("S-1", vec![stored(&ok)]), ("S-2", vec![])]);
+    ], vec![("S-1", vec![stored(&ok)]), ("S-2", vec![]), (LOCAL_MACHINE, vec![stored(&ok)])]);
     let ax = Axis::for_containers(&w.containers, NOW);
     let rows = rows(&w, 30, &RevCache::new(), &ax);
     assert_eq!(rows.len(), 3);
     assert_eq!((rows[0].status, rows[0].until.as_str(), rows[0].note.as_str()), (Status::Expired, "19.06.2024", "истёк"));
     assert!(rows[0].ghost_end.is_some());
-    assert_eq!((rows[1].title.as_str(), rows[1].subtitle.as_str(), rows[1].users.as_str()), ("Примеров Игорь Петрович", "ООО \"Ромашка\"", "1 / 2"));
+    assert_eq!((rows[1].title.as_str(), rows[1].subtitle.as_str(), rows[1].on_pc.as_str()), ("Примеров Игорь Петрович", "ООО \"Ромашка\"", "да"));
+    assert_eq!(rows[0].on_pc, "нет");
     assert_eq!((rows[2].title.as_str(), rows[2].status), ("c", Status::Broken));
 
     let mut cache = RevCache::new();
@@ -291,7 +293,7 @@ fn rows_and_details_from_world() {
     assert_eq!(d.stamp, "Действует до 01.06.2027");
     assert_eq!((d.key_type.as_str(), d.source.as_str(), d.revocation.as_str()), ("ГОСТ 2012-256", "из файла .cer", "не отозван"));
     assert_eq!((d.inn.as_str(), d.inn_le.as_str(), d.snils.as_str(), d.kpp.as_str()), ("770000000000", "7700000000", "00000000000", "—"));
-    assert_eq!((d.inst_n, d.inst_m), (1, 2));
+    assert_eq!((d.on_pc.as_str(), d.in_profiles), ("да", 1));
     assert_eq!(d.thumb, "02".repeat(20));
     let d0 = details(&w, 0, 30, &cache, &plan);
     assert_eq!((d0.stamp.as_str(), d0.key_until.as_str(), d0.key_short), ("Истёк 19.06.2024", "19.06.2024 — раньше сертификата", true));

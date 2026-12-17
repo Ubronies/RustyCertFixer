@@ -104,18 +104,19 @@ pub fn ghost_end(ax: &Axis, c: &CertInfo) -> Option<f32> {
     c.key_not_after.is_some_and(|k| k < c.not_after).then(|| ax.frac(c.not_after))
 }
 
-/// (в скольких «Личных» профилей стоит отпечаток, сколько профилей прочитано).
-pub fn installed(w: &World, thumb: &[u8; 20]) -> (usize, usize) {
-    let profiles = w.stores.iter().filter(|(l, _)| l != LOCAL_MACHINE);
-    let (mut n, mut m) = (0, 0);
-    for (_, certs) in profiles {
-        m += 1;
-        if certs.iter().any(|s| s.cert.thumbprint == *thumb) { n += 1; }
-    }
-    (n, m)
+/// Стоит ли отпечаток в «Личном» локального компьютера; None — это хранилище не прочитано.
+pub fn on_pc(w: &World, thumb: &[u8; 20]) -> Option<bool> {
+    w.stores.iter().find(|(l, _)| l == LOCAL_MACHINE).map(|(_, certs)| certs.iter().any(|s| s.cert.thumbprint == *thumb))
 }
 
-pub fn users_text(n: usize, m: usize) -> String { format!("{n} / {m}") }
+pub fn on_pc_text(v: Option<bool>) -> &'static str {
+    match v { Some(true) => "да", Some(false) => "нет", None => "—" }
+}
+
+/// В скольких «Личных» профилей отпечаток ещё стоит (от прошлых версий или поставлен вручную).
+pub fn in_profiles(w: &World, thumb: &[u8; 20]) -> usize {
+    w.stores.iter().filter(|(l, certs)| l != LOCAL_MACHINE && certs.iter().any(|s| s.cert.thumbprint == *thumb)).count()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Filter { All, Valid, Soon, Expired, Revoked, Incomplete }
@@ -294,7 +295,8 @@ pub struct RowView {
     pub ghost_end: Option<f32>,
     pub until: String,
     pub note: String,
-    pub users: String,
+    /// «На ПК»: да / нет / —
+    pub on_pc: String,
 }
 
 /// Заголовок и подпись: человек и организация, или организация и человек, если сертификат на ЮЛ.
@@ -324,7 +326,7 @@ pub fn rows(w: &World, soon_days: i64, cache: &RevCache, ax: &Axis) -> Vec<RowVi
             ghost_end: ci.and_then(|ci| ghost_end(ax, ci)),
             until: ci.map_or("—".into(), |ci| date(ci.expires())),
             note: row_note(s, ci.map_or(w.now, |ci| ci.expires()), w.now),
-            users: ci.map_or(String::new(), |ci| { let (n, m) = installed(w, &ci.thumbprint); users_text(n, m) }),
+            on_pc: ci.map_or(String::new(), |ci| on_pc_text(on_pc(w, &ci.thumbprint)).into()),
         }
     }).collect()
 }
@@ -348,8 +350,9 @@ pub struct DetailsView {
     pub key_short: bool,
     pub revocation: String,
     pub rename: Option<RenamePreview>,
-    pub inst_n: usize,
-    pub inst_m: usize,
+    /// «да» / «нет» / «—» (хранилище компьютера не прочитано)
+    pub on_pc: String,
+    pub in_profiles: usize,
     pub thumb: String,
     pub folder: String,
     pub has_cert: bool,
@@ -372,7 +375,6 @@ pub fn details(w: &World, i: usize, soon_days: i64, cache: &RevCache, rename_pla
     let (name, org) = who(c);
     let opt = |v: Option<&String>| v.cloned().unwrap_or_else(|| "—".into());
     let short = ci.is_some_and(|ci| ci.key_not_after.is_some_and(|k| k < ci.not_after));
-    let (inst_n, inst_m) = ci.map_or((0, installed(w, &[0; 20]).1), |ci| installed(w, &ci.thumbprint));
     DetailsView {
         status: s,
         stamp: stamp(s, ci),
@@ -395,8 +397,8 @@ pub fn details(w: &World, i: usize, soon_days: i64, cache: &RevCache, rename_pla
         key_short: short,
         revocation: revocation_text(ci.and_then(|c| cache.get(&c.thumbprint))),
         rename: rename_preview(rename_plan, c),
-        inst_n,
-        inst_m,
+        on_pc: on_pc_text(ci.and_then(|c| on_pc(w, &c.thumbprint))).into(),
+        in_profiles: ci.map_or(0, |c| in_profiles(w, &c.thumbprint)),
         thumb: ci.map_or(String::new(), |c| thumb_hex(&c.thumbprint)),
         folder: c.folder.clone(),
         has_cert: ci.is_some(),

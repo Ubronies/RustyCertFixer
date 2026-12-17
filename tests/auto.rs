@@ -1,6 +1,6 @@
 mod common;
 use common::{Spec, make_cert};
-use rcf::auto::{run_daily_with, run_logon_with};
+use rcf::auto::run_daily_with;
 use rcf::container::{encode_name_key, reader_fqcn, scan};
 use rcf::naming::container_name;
 use rcf::ops::{Effects, World};
@@ -30,12 +30,12 @@ fn mk(root: &Path, folder: &str, name: &str, not_after: OffsetDateTime) {
     fs::write(d.join("header.key"), h).unwrap();
 }
 
-/// Снимок tempdir-«диска K» с одним профилем; `stores` — что уже стоит в его «Личном».
+/// Снимок tempdir-«диска K» с одним профилем; `stores` — что уже стоит в «Личном» компьютера.
 fn world(root: &Path, stores: Vec<StoredCert>, vol: Option<&str>) -> World {
     World {
         root: root.into(),
         containers: scan(root).unwrap(),
-        stores: vec![(S1.into(), stores), ("LocalMachine".into(), vec![])],
+        stores: vec![(S1.into(), vec![]), ("LocalMachine".into(), stores)],
         reg: vec![],
         now: NOW,
         gost_only: false,
@@ -97,7 +97,8 @@ fn daily_keeps_expired_without_auto_delete() {
     assert_eq!(rc, 0, "{log:#?}");
     assert!(r.join("exp.000").is_dir());
     assert!(!r.join("old.000").exists(), "не переименован: {log:#?}");
-    assert!(f.calls.iter().any(|c| c.starts_with(&format!("add {S1}"))), "{:?}", f.calls);
+    assert!(f.calls.iter().any(|c| c.starts_with("add LocalMachine")), "{:?}", f.calls);
+    assert!(!f.calls.iter().any(|c| c.starts_with(&format!("add {S1}"))), "в профили не ставим: {:?}", f.calls);
     assert!(!f.calls.iter().any(|c| c.starts_with("remove") || c.starts_with("regrm")), "{:?}", f.calls);
     let z = zips(r);
     assert_eq!(z.len(), 2, "{z:?}");
@@ -162,24 +163,20 @@ fn daily_without_k_returns_0() {
 }
 
 #[test]
-fn logon_installs_for_loaded_profiles_and_reports_failure() {
+fn daily_installs_once_into_local_machine_and_reports_failure() {
     let t = tempfile::tempdir().unwrap();
     let r = t.path();
-    mk(r, "old.000", "oldname", VALID);
+    let der = make_cert(Spec { not_after: VALID, ..Spec::default() });
+    let ci = rcf::cert::parse_der(&der).unwrap();
+    let (name, folder) = (container_name(&ci, &HashSet::new()), rcf::naming::folder_name(&ci, &HashSet::new()).unwrap());
+    mk(r, &folder, &name, VALID);
     let mut f = fake(r);
-    let mut log = vec![];
-    let rc = run_logon_with(&mut || Ok(world(r, vec![], Some(VOL))), &mut f, &mut |l| log.push(l.to_string()));
+    let (rc, log) = daily(r, &settings(false), Some(VOL), &mut f, false);
     assert_eq!(rc, 0, "{log:#?}");
-    assert_eq!(f.calls, [format!(r"add {S1} {VOL}\old.000\0001")]);
-    assert!(r.join("old.000").is_dir(), "вход не переименовывает");
+    assert_eq!(f.calls, [format!(r"add LocalMachine {VOL}\{folder}\0001")]);
 
     let mut f = Fake { fail_add: true, ..fake(r) };
-    let rc = run_logon_with(&mut || Ok(world(r, vec![], Some(VOL))), &mut f, &mut |_| {});
-    assert_eq!(rc, 1);
-
-    let mut f = fake(r);
-    let rc = run_logon_with(&mut || Err(LoadError::NoK), &mut f, &mut |_| {});
-    assert_eq!(rc, 0);
+    assert_eq!(daily(r, &settings(false), Some(VOL), &mut f, false).0, 1);
 }
 
 #[test]
@@ -206,7 +203,6 @@ fn load_errors_other_than_no_k_give_1() {
     let mut log = vec![];
     assert_eq!(run_daily_with(&settings(false), &mut other.clone(), &mut fake(r), &mut |l| log.push(l.to_string()), &mut |_| false), 1);
     assert!(log.iter().any(|l| l.contains("реестр недоступен")), "{log:#?}");
-    assert_eq!(run_logon_with(&mut other.clone(), &mut fake(r), &mut |_| {}), 1);
     // первая загрузка удалась, повторная — нет
     let mut n = 0;
     let mut flaky = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::Other("сбой".into())) } };

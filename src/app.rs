@@ -117,7 +117,7 @@ fn key_row(r: &view::RowView, checked: bool) -> KeyRow {
         ghost_end: r.ghost_end.unwrap_or(0.0),
         until: r.until.clone().into(),
         note: r.note.clone().into(),
-        users: r.users.clone().into(),
+        on_pc: r.on_pc.clone().into(),
         checked,
     }
 }
@@ -149,8 +149,8 @@ fn details(s: &State) -> Details {
         new_folder: rn.new_folder.into(),
         old_name: rn.old_name.into(),
         new_name: rn.new_name.into(),
-        inst_n: d.inst_n as i32,
-        inst_m: d.inst_m as i32,
+        on_pc: d.on_pc.into(),
+        in_profiles: d.in_profiles as i32,
         has_cert: d.has_cert,
         can_delete: d.status == Status::Expired,
     }
@@ -261,7 +261,7 @@ type Loaded = Result<(World, Vec<Action>), LoadError>;
 
 /// Снимок системы и план имён к нему (для превью в карточке). Мьютекс авторежима держит вызывающий.
 fn load_unlocked() -> Loaded {
-    let w = rcf::world::load_world(Path::new(ROOT), now(), false, &mut log)?;
+    let w = rcf::world::load_world(Path::new(ROOT), now(), &mut log)?;
     let plan = ops::plan_rename(&w, &mut log);
     Ok((w, plan))
 }
@@ -387,8 +387,8 @@ fn copy_from_token(w: &World, src: &TokenContainer) -> Result<String, String> {
     let name = rcf::naming::container_name(cert, &taken);
     let dir = rcf::token::copy_to_root(src, &w.root, &name)?;
     log(&format!("С токена {} скопирован ключ в {} ({name})", src.reader, dir.display()));
-    let w2 = rcf::world::load_world(&w.root, now(), false, &mut log).map_err(|e| e.to_string())?;
-    let plan: Vec<Action> = ops::plan_install(&w2, None).into_iter()
+    let w2 = rcf::world::load_world(&w.root, now(), &mut log).map_err(|e| e.to_string())?;
+    let plan: Vec<Action> = ops::plan_install(&w2).into_iter()
         .filter(|a| matches!(a, Action::Install { thumb, .. } if *thumb == cert.thumbprint)).collect();
     if plan.is_empty() { return Ok(format!("Готово: ключ скопирован в {}", dir.display())); }
     let zip = ops::execute(&w2, &plan, "install", &mut log)?;
@@ -432,7 +432,7 @@ fn wire_actions(ui: &MainWindow) {
     let weak = ui.as_weak();
     ui.on_act_rename(move || ask_exec(&weak.unwrap(), "rename", "Привести имена", |_, rp| rp.to_vec(), None, "Имена уже в порядке"));
     let weak = ui.as_weak();
-    ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить всем", |w, _| ops::plan_install(w, None), None,
+    ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить на ПК", |w, _| ops::plan_install(w), None,
         "Все действующие сертификаты уже установлены"));
     let weak = ui.as_weak();
     ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие", |w, _| ops::plan_delete_expired(w, &mut log), None,
@@ -536,7 +536,7 @@ fn wire_actions(ui: &MainWindow) {
             }).collect();
             let root = with(|s| s.world.as_ref().map(|w| w.root.clone())).unwrap_or_else(|| PathBuf::from(ROOT));
             let body = format!("Отмеченный ниже контейнер будет скопирован с токена в {} под именем по правилам, \
-                затем установка всем пользователям, копия в {}.\nКриптоПро спросит ПИН токена и пароль для копии.",
+                затем установка на компьютер (для всех пользователей), копия в {}.\nКриптоПро спросит ПИН токена и пароль для копии.",
                 root.display(), root.join("_RCF").join("backup").display());
             confirm(ui, "Скопировать ключ с токена на K", &body, "", &view::backup_hint(&root, "install"), choices, "Скопировать", Pending::Token { list });
         });

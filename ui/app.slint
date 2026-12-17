@@ -268,7 +268,7 @@ export component MainWindow inherits Window {
                 Text { text: root.selected-text; font-weight: 600; color: Theme.ink; vertical-alignment: center; }
                 Rectangle { width: 6px; }
                 VerticalLayout { alignment: center; Btn { text: "Привести имена"; enabled: root.can-act; clicked => { root.act-rename(); } } }
-                VerticalLayout { alignment: center; Btn { text: "Установить всем"; enabled: root.can-act; clicked => { root.act-install(); } } }
+                VerticalLayout { alignment: center; Btn { text: "Установить на ПК"; enabled: root.can-act; clicked => { root.act-install(); } } }
                 VerticalLayout { alignment: center; Btn { text: "Проверить отзыв"; enabled: root.can-act; clicked => { root.act-revoke(); } } }
                 VerticalLayout { alignment: center; Btn { text: "Удалить истёкшие…"; danger: true; enabled: root.can-act; clicked => { root.act-delete-expired(); } } }
                 Rectangle { width: 8px; horizontal-stretch: 0; }

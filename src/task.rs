@@ -1,8 +1,10 @@
-//! Задачи Планировщика авторежима: "RCF auto" (ежедневно 03:00, `--auto`) и
-//! "RCF logon" (вход любого пользователя, `--auto-logon`), обе от SYSTEM, без окна.
+//! Задача Планировщика авторежима "RCF auto": ежедневно 03:00, `--auto`, от SYSTEM, без окна.
+//! Задачи при входе ("RCF logon") больше нет: сертификаты ставятся в «Локальный компьютер»; оставшаяся
+//! от старой версии удаляется при включении и выключении авторежима.
 use std::os::windows::process::CommandExt;
 
 pub const DAILY: &str = "RCF auto";
+/// Задача прошлых версий, только для удаления.
 pub const LOGON: &str = "RCF logon";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -45,10 +47,6 @@ pub fn daily_xml(exe: &str) -> String {
         "\n    <StartWhenAvailable>true</StartWhenAvailable>", exe, "--auto")
 }
 
-pub fn logon_xml(exe: &str) -> String {
-    xml("<LogonTrigger>\n      <Enabled>true</Enabled>\n      <Delay>PT1M</Delay>\n    </LogonTrigger>", "", exe, "--auto-logon")
-}
-
 fn schtasks(args: &[&str]) -> Result<(), String> {
     let o = std::process::Command::new(crate::winsys::system_dir().join("schtasks.exe"))
         .args(args).creation_flags(CREATE_NO_WINDOW).output().map_err(|e| format!("schtasks не запустился: {e}"))?;
@@ -78,20 +76,17 @@ fn delete(name: &str) -> Result<(), String> {
     }
 }
 
-/// true — создать (заменить) обе задачи с путём текущего exe; false — удалить обе.
-/// Если вторая не создалась, первая удаляется: авторежим не остаётся включённым наполовину.
+/// Убрать задачу при входе от прошлых версий; её отсутствие — не ошибка.
+pub fn delete_legacy_logon() -> Result<(), String> { delete(LOGON) }
+
+/// true — создать (заменить) ежедневную задачу с путём текущего exe; false — удалить её.
+/// В обоих случаях убирается оставшаяся задача при входе (не вышло — только в журнал).
 pub fn task_set(enabled: bool) -> Result<(), String> {
-    if !enabled {
-        let (a, b) = (delete(DAILY), delete(LOGON));
-        return a.and(b);
-    }
+    if let Err(e) = delete_legacy_logon() { crate::applog::log(&e); }
+    if !enabled { return delete(DAILY); }
     let exe = crate::update::trusted_exe()?;
     // \\?\ в команде задачи не нужен: путь уже настоящий (canonicalize)
     let exe = exe.to_string_lossy();
     let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe);
-    create(DAILY, &daily_xml(exe))?;
-    create(LOGON, &logon_xml(exe)).map_err(|e| match delete(DAILY) {
-        Ok(()) => e,
-        Err(d) => format!("{e}; откат не удался: {d}"),
-    })
+    create(DAILY, &daily_xml(exe))
 }

@@ -26,8 +26,8 @@ export struct Details {
     new-folder: string,
     old-name: string,
     new-name: string,
-    inst-n: int,
-    inst-m: int,
+    on-pc: string,
+    in-profiles: int,
     has-cert: bool,
     can-delete: bool,
 }
@@ -172,18 +172,13 @@ export component DetailsPane inherits Rectangle {
             }
 
             Section { text: "Установлен в «Личное»"; }
-            if root.d.inst-m > 0: HorizontalLayout {
-                spacing: root.d.inst-m > 30 ? 1px : 3px;
-                height: 6px;
-                for i in root.d.inst-m: Rectangle {
-                    border-radius: 2px;
-                    background: i < root.d.inst-n ? Theme.ok : Theme.line;
-                }
-            }
-            Rectangle { height: 6px; }
             Text {
-                text: root.d.inst-m == 0 ? "профили не прочитаны" : "у \{root.d.inst-n} из \{root.d.inst-m} пользователей";
+                text: "Установлен на компьютере: " + (root.d.on-pc == "—" ? "хранилище не прочитано" : root.d.on-pc);
                 color: Theme.ink-2;
+            }
+            if root.d.in-profiles > 0: Text {
+                text: "Ещё в профилях: \{root.d.in-profiles}";
+                color: Theme.ink-3;
             }
             Rectangle { height: 18px; }
             HorizontalLayout {

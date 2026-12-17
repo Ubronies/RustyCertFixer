@@ -260,7 +260,7 @@ pub fn import_with(w: &World, items: &[ImportItem], log: &mut dyn FnMut(&str), e
     }
     if thumbs.is_empty() { return Err("ничего не скопировано".into()); }
     let w2 = World { containers: scan(&w.root).map_err(|e| e.to_string())?, ..w.clone() };
-    let acts: Vec<Action> = plan_install(&w2, None).into_iter()
+    let acts: Vec<Action> = plan_install(&w2).into_iter()
         .filter(|a| matches!(a, Action::Install { thumb, .. } if thumbs.contains(thumb))).collect();
     if acts.is_empty() { return Ok(backup); }
     execute_with(&w2, &acts, "install", log, eff).map_err(|e| format!(

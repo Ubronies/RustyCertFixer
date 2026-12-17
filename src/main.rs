@@ -4,7 +4,7 @@ mod app;
 #[cfg(debug_assertions)]
 mod demo;
 
-use rcf::auto::{AutoTrigger, run_auto};
+use rcf::auto::run_auto;
 use rcf::winsys::{is_admin, wide};
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
@@ -18,11 +18,8 @@ fn main() {
         app::run(Some(demo::world(now)));
         return;
     }
-    let trigger = std::env::args().skip(1).find_map(|a| match a.as_str() {
-        "--auto" => Some(AutoTrigger::Daily),
-        "--auto-logon" => Some(AutoTrigger::Logon),
-        _ => None,
-    });
+    // `--auto-logon` — от старой задачи при входе: окно от SYSTEM не открываем, задачу убираем
+    let trigger = std::env::args().skip(1).find(|a| a == "--auto" || a == "--auto-logon");
     if !is_admin() {
         // из Планировщика окно никто не закроет: только журнал
         if trigger.is_some() {
@@ -35,8 +32,14 @@ fn main() {
         std::process::exit(1);
     }
     if let Ok(me) = std::env::current_exe() { rcf::update::cleanup(&me); }
-    if let Some(t) = trigger {
-        std::process::exit(run_auto(t));
+    match trigger.as_deref() {
+        Some("--auto") => std::process::exit(run_auto()),
+        Some(_) => {
+            rcf::applog::log("Запуск от старой задачи при входе: задачи входа больше нет, удаляю её");
+            if let Err(e) = rcf::task::delete_legacy_logon() { rcf::applog::log(&e); }
+            std::process::exit(0);
+        }
+        None => {}
     }
     app::run(None);
 }
