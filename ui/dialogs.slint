@@ -2,13 +2,18 @@
 import { ScrollView, SpinBox } from "std-widgets.slint";
 import { Theme, Btn, CheckRow } from "theme.slint";
 
-// Затемнение и перехват клавиатуры: фокус-область — предок карточки, поэтому Tab и Enter,
-// не принятые полями внутри, сюда и всплывают и до окна позади не доходят. Esc закрывает.
+// Затемнение и перехват клавиатуры: фокус-область — предок карточки, поэтому клавиши,
+// не принятые полями внутри, всплывают сюда и до окна позади не доходят.
+// Tab/Shift+Tab пропускаем — фокус ходит между кнопками; Enter, если его не взяла
+// кнопка в фокусе, — главная кнопка; Esc закрывает.
 component Modal inherits FocusScope {
     callback dismiss;
+    callback primary;
     init => { self.focus(); }
     key-pressed(e) => {
+        if e.text == Key.Tab || e.text == Key.Backtab { return reject; }
         if e.text == Key.Escape { root.dismiss(); }
+        if e.text == Key.Return { root.primary(); }
         accept
     }
     Rectangle { background: Theme.ink.with-alpha(0.35); }
@@ -33,6 +38,7 @@ export component ConfirmDialog inherits Rectangle {
 
     Modal {
         dismiss => { root.cancel(); }
+        primary => { if root.can-run { root.run(); } else { root.cancel(); } }
 
         card := Rectangle {
             width: min(640px, root.width - 80px);
@@ -112,6 +118,7 @@ export component SettingsDialog inherits Rectangle {
 
     Modal {
         dismiss => { root.cancel(); }
+        primary => { if root.can-save { root.save(); } }
 
         Rectangle {
             width: 480px;

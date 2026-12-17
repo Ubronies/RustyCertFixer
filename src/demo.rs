@@ -25,7 +25,9 @@ struct K {
     users: usize,
 }
 
-const PROFILES: usize = 14;
+/// Выдуманные папки профилей (по числу пользователей).
+const USERS: [&str; 14] = ["ivanov", "petrova", "sidorov", "kuznetsova", "smirnov", "popova", "vasiliev", "sokolova",
+    "mikhailov", "novikova", "fedorov", "morozova", "volkov", "alekseeva"];
 
 fn keys() -> Vec<K> {
     let k = |folder, name, cn, fio, org, from, to, thumb, users| K {
@@ -47,6 +49,8 @@ fn keys() -> Vec<K> {
         k("Maple-270905", "OOO_Klen_Sokolova_ES_do_05.09.2027", "Соколова Елена Сергеевна", ("Соколова", "Елена Сергеевна"), Some("ООО «Клён»"), -102, 262, 12, 13),
     ]
 }
+
+fn sid(p: usize) -> String { format!("S-1-5-21-0-0-0-{}", 1001 + p) }
 
 fn inn(t: u8) -> String { format!("77000000{:04}", t as u32 * 37) }
 
@@ -78,7 +82,7 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
     }).collect();
     containers.push(Container { dir: root.join("broken01"), folder: "broken01".into(), name: "broken".into(), complete: true, cert: None, cert_from_cer: false });
 
-    let mut stores: Vec<(String, Vec<StoredCert>)> = (0..PROFILES).map(|p| (format!("S-1-5-21-0-0-0-{}", 1001 + p), vec![])).collect();
+    let mut stores: Vec<(String, Vec<StoredCert>)> = (0..USERS.len()).map(|p| (sid(p), vec![])).collect();
     for (k, c) in keys().iter().zip(&containers) {
         for (_, certs) in stores.iter_mut().take(k.users) {
             if certs.iter().any(|s| s.cert.thumbprint == [k.thumb; 20]) { continue; }
@@ -87,9 +91,11 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
         }
     }
     stores.push((LOCAL_MACHINE.into(), vec![]));
+    let profiles = USERS.iter().enumerate()
+        .map(|(i, u)| rcf::profiles::Profile { sid: sid(i), path: PathBuf::from(format!(r"C:\Users\{u}")) }).collect();
     let mut cache = RevCache::new();
     cache.insert([12; 20], Revocation::Revoked);
     cache.insert([2; 20], Revocation::Good);
-    let w = World { root, containers, stores, reg: vec![], now, gost_only: true, k_volume: Some(r"FAT12\DEMO_K".into()), profiles: vec![], incomplete: vec![] };
+    let w = World { root, containers, stores, reg: vec![], now, gost_only: true, k_volume: Some(r"FAT12\DEMO_K".into()), profiles, incomplete: vec![] };
     (w, cache)
 }

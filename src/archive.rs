@@ -141,7 +141,6 @@ fn extract_rar(path: &Path, into: &Path) -> Result<(), String> {
 
 fn is_container(d: &Path) -> bool { d.join("header.key").is_file() && d.join("name.key").is_file() }
 
-/// В найденный контейнер не заходим: его `backup (n)` — не отдельный контейнер.
 /// Временная папка импорта (там распакованные закрытые ключи): удаляется при Drop, в каком бы потоке
 /// и каким бы путём ни кончился импорт — отмена, ошибка, паника, закрытие окна.
 pub struct TmpDir(PathBuf);
@@ -162,6 +161,7 @@ pub fn sweep_import_tmp(root: &Path) -> usize {
         .filter(|e| fs::remove_dir_all(e.path()).is_ok()).count()
 }
 
+/// В найденный контейнер не заходим: его `backup (n)` — не отдельный контейнер.
 pub fn find_containers(dir: &Path) -> Vec<PathBuf> {
     if is_container(dir) { return vec![dir.to_path_buf()]; }
     let mut subs: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten()

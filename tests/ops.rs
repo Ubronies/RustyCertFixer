@@ -328,6 +328,9 @@ fn execute_delete_removes_dir_and_cert() {
     for n in ["keys/abcd.000/header.key", "keys/abcd.000/backup (1)/old.key", "reg/0.reg", cer.as_str(), "manifest.txt"] {
         assert!(names.iter().any(|x| x == n), "{n} not in {names:?}");
     }
+    let mut m = String::new();
+    std::io::Read::read_to_string(&mut zip::ZipArchive::new(fs::File::open(&zip).unwrap()).unwrap().by_name("manifest.txt").unwrap(), &mut m).unwrap();
+    assert!(m.starts_with(&describe(&w, &a)) && m.contains(&cer[6..46]) && m.contains(S1), "{m}");
 }
 
 #[test]
@@ -342,21 +345,48 @@ fn execute_refuses_unplanned_delete() {
 }
 
 #[test]
-fn describe_lists_every_action() {
+fn describe_groups_by_certificate_for_people() {
     let t = tempfile::tempdir().unwrap();
-    let mut w = world(t.path(), vec![], vec![]);
-    w.profiles = vec![rcf::profiles::Profile { sid: S1.into(), path: r"C:\Users\ivanov".into() }];
+    let r = t.path();
+    let exp = cert(EXPIRED, 0xAB);
+    let ok = cert(VALID, 1);
+    let mut w = world(r, vec![
+        cont(r, "x.000", "x", Some(exp.clone()), true, false),
+        cont(r, "Lebedev2", "Lebedev копия", Some(ok.clone()), true, false),
+    ], vec![(S1, vec![]), (S2, vec![]), ("S-1-5-21-9-9-9-9999", vec![]), (LOCAL_MACHINE, vec![])]);
+    w.profiles = vec![
+        rcf::profiles::Profile { sid: S1.into(), path: r"C:\Users\ivanov".into() },
+        rcf::profiles::Profile { sid: S2.into(), path: r"C:\Users\petrova".into() },
+    ];
     let a = vec![
-        Action::DeleteDir { dir: "K:\\x.000".into() },
-        Action::DeleteStoreCert { loc: "LocalMachine".into(), thumb: [0xAB; 20] },
+        Action::DeleteStoreCert { loc: LOCAL_MACHINE.into(), thumb: [0xAB; 20] },
         Action::DeleteStoreCert { loc: S1.into(), thumb: [0xAB; 20] },
+        Action::DeleteStoreCert { loc: S2.into(), thumb: [0xAB; 20] },
+        Action::DeleteDir { dir: r.join("x.000") },
+        Action::Rename { dir: r.join("Lebedev2"), new_folder: "Lebe2-280316".into(), new_name: "Primerov_IP_do_16.03.2028".into(), old_name: "Lebedev копия".into() },
         Action::Install { profile_sid: None, thumb: [1; 20], fqcn: "f".into() },
+        Action::DeleteStoreCert { loc: "S-1-5-21-9-9-9-9999".into(), thumb: [0x5C; 20] }, // сирота: владельца не знаем
     ];
     let d = describe(&w, &a);
-    assert_eq!(d.lines().count(), 4, "{d}");
-    assert!(d.contains("x.000") && d.contains("ABABAB") && d.contains("Локальный компьютер"), "{d}");
-    assert!(d.contains(&format!("ivanov ({S1})")), "{d}");
-    assert!(d.contains("у кого загружается профиль"), "{d}");
+    let groups: Vec<&str> = d.split("\n\n").collect();
+    assert_eq!(groups.len(), 3, "{d}");
+    // владелец: фамилия и инициалы, организация, срок; строки действий с отступом
+    assert!(groups[0].starts_with("Примеров И. П., ООО \"Ромашка\" — до 01.01.2025\n"), "{d}");
+    assert!(groups[0].contains("   удалить сертификат у 2 пользователей: ivanov, petrova"), "{d}");
+    assert!(groups[0].contains("   удалить сертификат из «Локального компьютера»"), "{d}");
+    assert!(groups[0].contains(&format!("   удалить папку {}", r.join("x.000").display())), "{d}");
+    assert!(groups[1].contains("   Lebedev2 → Lebe2-280316 (контейнер: Primerov_IP_do_16.03.2028)"), "{d}");
+    assert!(groups[1].contains("   установить всем (3 пользователя)"), "{d}");
+    // сирота: короткий хвост отпечатка; профиль без папки — SID
+    assert!(groups[2].starts_with("Сертификат 5C5C5C5C…"), "{d}");
+    assert!(groups[2].contains("у пользователя S-1-5-21-9-9-9-9999"), "{d}");
+    // ни полных отпечатков, ни SID известных профилей
+    assert!(!d.contains(&"AB".repeat(20)) && !d.contains(S1), "{d}");
+
+    // для manifest.txt: тот же текст и машинный раздел в конце
+    let m = describe_manifest(&w, &a);
+    assert!(m.starts_with(&d), "{m}");
+    assert!(m.contains(&"AB".repeat(20)) && m.contains(S1) && m.contains("Локальный компьютер"), "{m}");
 }
 
 #[test]

@@ -515,7 +515,10 @@ fn wire_actions(ui: &MainWindow) {
                 r.map(|z| format!("Готово, копия: {}", z.display()))
             }),
             Pending::Token { list } => {
-                let Some(src) = list.into_iter().nth(choice) else { return };
+                let Some(src) = list.into_iter().nth(choice) else {
+                    return confirm(&ui, "Ключ не выбран", "Выбранного ключа нет в списке. Нажмите «Добавить с токена…» ещё раз.",
+                        "", "", vec![], "", Pending::Info { _tmp: None });
+                };
                 mutate(&ui, "Копирую с токена: следуйте окнам КриптоПро…", move |w| copy_from_token(w, &src));
             }
             p @ Pending::Info { .. } => drop_off_thread(p),

@@ -279,9 +279,107 @@ fn line(w: &World, a: &Action) -> String {
     }
 }
 
-/// По строке на действие: для окна подтверждения и manifest.txt.
+/// Имя пользователя для людей: папка профиля, SID — только если профиль неизвестен.
+fn user_name(w: &World, loc: &str) -> String {
+    w.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).and_then(|p| p.path.file_name())
+        .map_or_else(|| loc.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// «Примеров И. П., ООО «Ромашка» — до 08.08.2026»; сертификат на организацию — по организации.
+fn owner(c: &CertInfo) -> String {
+    let initials: String = c.given.as_deref().unwrap_or("").split_whitespace()
+        .filter_map(|p| p.chars().next()).map(|ch| format!(" {ch}.")).collect();
+    let who = match (c.surname.as_deref(), c.org.as_deref()) {
+        (Some(sn), Some(org)) if !sn.is_empty() => format!("{sn}{initials}, {org}"),
+        (Some(sn), None) if !sn.is_empty() => format!("{sn}{initials}"),
+        (_, Some(org)) => org.to_string(),
+        _ => c.cn.clone(),
+    };
+    format!("{who} — до {}", crate::view::date(c.expires()))
+}
+
+/// Отпечаток, к которому относится действие (для группировки), и папка, если отпечатка нет.
+fn group_key(w: &World, a: &Action) -> ([u8; 20], Option<PathBuf>) {
+    let by_dir = |dir: &PathBuf| match w.containers.iter().find(|c| &c.dir == dir).and_then(|c| c.cert.as_ref()) {
+        Some(ci) => (ci.thumbprint, None),
+        None => ([0; 20], Some(dir.clone())),
+    };
+    match a {
+        Action::Rename { dir, .. } | Action::DeleteDir { dir } => by_dir(dir),
+        Action::Install { thumb, .. } | Action::Relink { thumb, .. } | Action::DeleteStoreCert { thumb, .. } => (*thumb, None),
+        Action::DeleteRegContainer { key_path } => match w.reg.iter().find(|r| &r.key_path == key_path).and_then(|r| r.cert.as_ref()) {
+            Some(ci) => (ci.thumbprint, None),
+            None => ([0; 20], Some(PathBuf::from(key_path))),
+        },
+    }
+}
+
+fn cert_by_thumb<'a>(w: &'a World, t: &[u8; 20]) -> Option<&'a CertInfo> {
+    w.containers.iter().filter_map(|c| c.cert.as_ref())
+        .chain(w.stores.iter().flat_map(|(_, cs)| cs.iter().map(|s| &s.cert)))
+        .chain(w.reg.iter().filter_map(|r| r.cert.as_ref()))
+        .find(|c| c.thumbprint == *t)
+}
+
+fn users_text(names: &[String]) -> String {
+    match names {
+        [one] => format!("у пользователя {one}"),
+        _ => {
+            let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+            let more = if names.len() > 3 { format!(", … (+{})", names.len() - 3) } else { String::new() };
+            format!("у {}: {}{more}", crate::view::plural(names.len(), "пользователя", "пользователей", "пользователей"), shown.join(", "))
+        }
+    }
+}
+
+/// Для людей (окно подтверждения, начало manifest.txt): по сертификату — владелец, срок и что с ним будет.
+/// Полные отпечатки и SID — только в `describe_manifest`.
 pub fn describe(w: &World, a: &[Action]) -> String {
-    a.iter().map(|x| line(w, x)).collect::<Vec<_>>().join("\n")
+    let mut keys: Vec<([u8; 20], Option<PathBuf>)> = vec![];
+    for x in a { let k = group_key(w, x); if !keys.contains(&k) { keys.push(k); } }
+    keys.iter().map(|k| {
+        let acts: Vec<&Action> = a.iter().filter(|x| group_key(w, x) == *k).collect();
+        let head = match (&k.1, cert_by_thumb(w, &k.0)) {
+            (None, Some(ci)) => owner(ci),
+            (None, None) => format!("Сертификат {}…", &hex(&k.0)[..8]),
+            (Some(p), _) => format!("Без сертификата: {}", p.display()),
+        };
+        let mut lines = vec![head];
+        let mut users = vec![];
+        let mut machine = false;
+        for x in &acts {
+            match x {
+                Action::DeleteStoreCert { loc, .. } if loc == LOCAL_MACHINE => machine = true,
+                Action::DeleteStoreCert { loc, .. } => users.push(user_name(w, loc)),
+                _ => {}
+            }
+        }
+        if !users.is_empty() { lines.push(format!("удалить сертификат {}", users_text(&users))); }
+        if machine { lines.push("удалить сертификат из «Локального компьютера»".into()); }
+        for x in &acts {
+            lines.push(match x {
+                Action::Rename { dir, new_folder, new_name, .. } => format!("{} → {new_folder} (контейнер: {new_name})",
+                    dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned())),
+                Action::Install { profile_sid: None, .. } => format!("установить всем ({})",
+                    crate::view::plural(w.profile_locs().len(), "пользователь", "пользователя", "пользователей")),
+                Action::Install { profile_sid: Some(s), .. } => format!("установить у пользователя {}", user_name(w, s)),
+                Action::Relink { thumb, old_fqcn, new_fqcn } => {
+                    let n = w.by_name(old_fqcn).map(|c| w.locs_linked(c, Some(thumb)).len()).unwrap_or(0);
+                    let to = w.by_name(new_fqcn).map_or_else(|_| new_fqcn.clone(), |c| c.folder.clone());
+                    format!("перепривязать к папке {to} ({})", crate::view::plural(n, "пользователь", "пользователя", "пользователей"))
+                }
+                Action::DeleteDir { dir } => format!("удалить папку {}", dir.display()),
+                Action::DeleteRegContainer { key_path } => format!("удалить контейнер в реестре {}", key_path.rsplit('\\').next().unwrap_or(key_path)),
+                Action::DeleteStoreCert { .. } => continue,
+            });
+        }
+        lines.iter().enumerate().map(|(i, l)| if i == 0 { l.clone() } else { format!("   {l}") }).collect::<Vec<_>>().join("\n")
+    }).collect::<Vec<_>>().join("\n\n")
+}
+
+/// manifest.txt: текст для людей и в конце — по строке на действие с полными отпечатками и SID.
+pub fn describe_manifest(w: &World, a: &[Action]) -> String {
+    format!("{}\n\nПо действиям (полные отпечатки и SID):\n{}", describe(w, a), a.iter().map(|x| line(w, x)).collect::<Vec<_>>().join("\n"))
 }
 
 /// Настоящие хранилища, профили и реестр.
@@ -357,7 +455,7 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     for (t, der) in &cers {
         b.add_bytes(&format!("certs/{}.cer", hex(t)), der).map_err(fail)?;
     }
-    let manifest = format!("{}\n\nВ копии:\n{}\n", describe(w, a), map.join("\n"));
+    let manifest = format!("{}\n\nВ копии:\n{}\n", describe_manifest(w, a), map.join("\n"));
     let zip = b.finish(&manifest).map_err(fail)?;
     log(&format!("Копия: {}", zip.display()));
 
