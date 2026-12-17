@@ -136,7 +136,7 @@ export component SettingsDialog inherits Rectangle {
                 Text { text: "Настройки"; font-family: Theme.display; font-size: 18px; color: Theme.ink; }
                 CheckRow {
                     text: "Обрабатывать ключи автоматически";
-                    hint: "Каждый день в 03:00 и при входе пользователя: имена, установка, проверка отзыва";
+                    hint: "Каждый день в 03:00: имена, установка на компьютер, удаление истёкших (если включено)";
                     checked <=> root.auto;
                 }
                 CheckRow {
