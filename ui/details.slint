@@ -93,6 +93,7 @@ export component DetailsPane inherits Rectangle {
     in property <Details> d;
     in property <bool> busy;
     in property <bool> demo;
+    in property <bool> enabled: true;
     callback copy-inn;
     callback copy-thumb;
     callback test-key;
@@ -154,13 +155,13 @@ export component DetailsPane inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Btn { text: "Копировать ИНН"; enabled: root.d.inn != "—"; clicked => { root.copy-inn(); } }
-                Btn { text: "Копировать отпечаток"; enabled: root.d.has-cert; clicked => { root.copy-thumb(); } }
+                Btn { text: "Копировать ИНН"; enabled: root.enabled && root.d.inn != "—"; clicked => { root.copy-inn(); } }
+                Btn { text: "Копировать отпечаток"; enabled: root.enabled && root.d.has-cert; clicked => { root.copy-thumb(); } }
             }
             Rectangle { height: 8px; }
             HorizontalLayout {
                 alignment: start;
-                Btn { text: "Проверить ключ"; enabled: root.d.has-cert && !root.busy && !root.demo; clicked => { root.test-key(); } }
+                Btn { text: "Проверить ключ"; enabled: root.enabled && root.d.has-cert && !root.busy && !root.demo; clicked => { root.test-key(); } }
             }
 
             if root.d.has-rename: Section { text: "Имена после «Привести имена»"; }
@@ -188,8 +189,8 @@ export component DetailsPane inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                Btn { text: "Удалить отовсюду…"; danger: true; enabled: root.d.can-delete && !root.busy; clicked => { root.delete-one(); } }
-                Btn { text: "Показать на K"; clicked => { root.show-on-k(); } }
+                Btn { text: "Удалить отовсюду…"; danger: true; enabled: root.enabled && root.d.can-delete && !root.busy; clicked => { root.delete-one(); } }
+                Btn { text: "Показать на K"; enabled: root.enabled; clicked => { root.show-on-k(); } }
             }
         }
     }

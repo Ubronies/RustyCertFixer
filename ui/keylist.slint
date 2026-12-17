@@ -84,6 +84,9 @@ export component KeyList inherits Rectangle {
     in property <string> empty-text: "Ничего не найдено";
     // индекс видимой строки или -1
     in property <int> current: -1;
+    // false — открыт диалог: строки и клавиатура не работают; при возврате фокус снова на таблице
+    in property <bool> enabled: true;
+    changed enabled => { if self.enabled { kbd.focus(); } }
     callback row-clicked(int);
     callback row-toggled(int);
 
@@ -146,13 +149,13 @@ export component KeyList inherits Rectangle {
                 if i == root.current: Rectangle { x: 0; width: 3px; background: Theme.seal; }
                 // фокус с клавиатуры: рамка вокруг выбранной строки
                 if i == root.current && kbd.has-focus: Rectangle { border-width: 2px; border-color: Theme.seal; }
-                row-touch := TouchArea { clicked => { kbd.focus(); root.row-clicked(i); } }
+                row-touch := TouchArea { enabled: root.enabled; clicked => { kbd.focus(); root.row-clicked(i); } }
                 HorizontalLayout {
                     padding-left: Cols.pad-l;
                     padding-right: Cols.pad-r;
                     Rectangle {
                         width: Cols.check;
-                        Check { x: 0; checked: r.checked; label: r.title; toggled => { root.row-toggled(i); } }
+                        Check { x: 0; enabled: root.enabled; checked: r.checked; label: r.title; toggled => { root.row-toggled(i); } }
                     }
                     VerticalLayout {
                         width: Cols.who;
@@ -198,6 +201,7 @@ export component KeyList inherits Rectangle {
     // стрелки — по строкам, пробел — флажок
     kbd := FocusScope {
         x: 0; y: 0; width: 0; height: 0;
+        enabled: root.enabled;
         key-pressed(e) => {
             if e.text == Key.DownArrow && root.current < root.rows.length - 1 { root.row-clicked(root.current + 1); return accept; }
             if e.text == Key.UpArrow && root.current > 0 { root.row-clicked(root.current - 1); return accept; }

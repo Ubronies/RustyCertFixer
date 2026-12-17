@@ -77,6 +77,7 @@ export component Btn inherits Rectangle {
 export component Check inherits Rectangle {
     in property <bool> checked;
     in property <string> label;
+    in property <bool> enabled: true;
     callback toggled;
     width: 14px; height: 14px;
     border-radius: 3px;
@@ -87,7 +88,8 @@ export component Check inherits Rectangle {
     accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-label: root.label;
-    accessible-action-default => { root.toggled(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
     if root.checked: Path {
         width: 10px; height: 10px;
         viewbox-width: 10; viewbox-height: 10;
@@ -97,6 +99,7 @@ export component Check inherits Rectangle {
     }
     TouchArea {
         x: -8px; y: -8px; width: parent.width + 16px; height: parent.height + 16px;
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.toggled(); }
     }
