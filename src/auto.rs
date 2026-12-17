@@ -2,13 +2,14 @@
 use crate::ops::{Action, Effects, World, execute_with, plan_delete_expired, plan_install, plan_rename};
 use crate::settings::Settings;
 use crate::status::{Status, status};
+use crate::world::LoadError;
 use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoTrigger { Daily, Logon }
 
-type Load<'a> = &'a mut dyn FnMut() -> Result<World, String>;
+type Load<'a> = &'a mut dyn FnMut() -> Result<World, crate::world::LoadError>;
 
 /// Пустой план не выполняется (иначе копятся пустые zip). false — шаг не удался.
 fn apply(w: &World, plan: Vec<Action>, name: &str, eff: &mut dyn Effects, log: &mut dyn FnMut(&str)) -> bool {
@@ -20,29 +21,35 @@ fn apply(w: &World, plan: Vec<Action>, name: &str, eff: &mut dyn Effects, log: &
     }
 }
 
-/// Перечитать снимок между шагами; ошибка — шаг не удался.
-fn reload(load: Load, log: &mut dyn FnMut(&str)) -> Option<World> {
-    load().map_err(|e| log(&format!("Повторное чтение не удалось: {e}"))).ok()
+/// Чтение снимка. Err(код выхода): нет K — 0 (или 1, если до этого уже был сбой), иное — 1.
+fn get(load: Load, ok: bool, log: &mut dyn FnMut(&str)) -> Result<World, i32> {
+    match load() {
+        Ok(w) => Ok(w),
+        Err(LoadError::NoK) => { log("Диска K нет, авторежим ничего не делает"); Err(if ok { 0 } else { 1 }) }
+        Err(LoadError::Other(e)) => { log(&format!("Чтение не удалось: {e}")); Err(1) }
+    }
+}
+
+fn done(what: &str, ok: bool, log: &mut dyn FnMut(&str)) -> i32 {
+    log(&format!("Авторежим ({what}) завершён{}", if ok { "" } else { " с ошибками" }));
+    if ok { 0 } else { 1 }
 }
 
 /// Обновление → скан → имена → установка всем → отзыв → удаление истёкших (если `auto_delete`).
-/// Нет диска K — 0; любой не удавшийся шаг — 1.
+/// Нет диска K — 0; любой не удавшийся шаг — 1. Сбой обновления только в журнал (без сети — норма).
 pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&str), revoked: &mut dyn FnMut(&[u8]) -> bool) -> i32 {
-    let mut ok = true;
     if s.auto_update {
         match crate::update::check_and_apply() {
             Ok(Some(m)) => log(&m),
             Ok(None) => {}
-            Err(e) => { log(&format!("Обновление: {e}")); ok = false; }
+            Err(e) => log(&format!("Обновление: {e}")),
         }
     }
-    let w = match load() {
-        Ok(w) => w,
-        Err(e) => { log(&format!("Авторежим: {e}, ничего не делаю")); return 0; }
-    };
+    let mut ok = true;
+    let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
     let plan = plan_rename(&w, log);
     ok &= apply(&w, plan, "rename", eff, log);
-    let Some(w) = reload(load, log) else { return 1 };
+    let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
     if w.k_volume.is_none() {
         log("Установка пропущена: том диска K не определён");
     } else {
@@ -58,19 +65,20 @@ pub fn run_daily_with(s: &Settings, load: Load, eff: &mut dyn Effects, log: &mut
         }
     }
     if s.auto_delete {
-        let Some(w) = reload(load, log) else { return 1 };
-        ok &= apply(&w, plan_delete_expired(&w), "delete", eff, log);
+        let w = match get(load, ok, log) { Ok(w) => w, Err(rc) => return rc };
+        if w.incomplete.is_empty() {
+            ok &= apply(&w, plan_delete_expired(&w), "delete", eff, log);
+        } else {
+            // не видя всех хранилищ, нельзя решить, что безопасно удалять
+            log(&format!("Удаление истёкших пропущено: не прочитано — {}", w.incomplete.join(", ")));
+        }
     }
-    log(if ok { "Авторежим (ежедневно) завершён" } else { "Авторежим (ежедневно) завершён с ошибками" });
-    if ok { 0 } else { 1 }
+    done("ежедневно", ok, log)
 }
 
 /// Установка недостающего каждому загруженному профилю (`load` даёт только их).
 pub fn run_logon_with(load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&str)) -> i32 {
-    let w = match load() {
-        Ok(w) => w,
-        Err(e) => { log(&format!("Авторежим при входе: {e}, ничего не делаю")); return 0; }
-    };
+    let w = match get(load, true, log) { Ok(w) => w, Err(rc) => return rc };
     let mut ok = true;
     if w.k_volume.is_none() {
         log("Установка пропущена: том диска K не определён");
@@ -79,42 +87,74 @@ pub fn run_logon_with(load: Load, eff: &mut dyn Effects, log: &mut dyn FnMut(&st
             ok &= apply(&w, plan_install(&w, Some(&p.sid)), "install", eff, log);
         }
     }
-    log(if ok { "Авторежим (вход) завершён" } else { "Авторежим (вход) завершён с ошибками" });
-    if ok { 0 } else { 1 }
+    done("вход", ok, log)
+}
+
+/// Владение мьютексом `Global\RCF_auto`: авторежим и ручные действия окна не идут одновременно.
+pub struct AutoLock(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for AutoLock {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::ReleaseMutex};
+        // SAFETY: мьютексом владеем мы (получен ожиданием в этом потоке), хэндл закрывается один раз
+        unsafe { ReleaseMutex(self.0); CloseHandle(self.0); }
+    }
+}
+
+/// Ждать мьютекс до `wait_ms`; None — занят дольше или не создан (причина в журнале).
+/// Брошенный мьютекс (упавший прошлый запуск) считается полученным.
+pub fn auto_lock(wait_ms: u32) -> Option<AutoLock> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+    // доступ SYSTEM и администраторам: окно (админ) открывает мьютекс, созданный задачей от SYSTEM
+    let Some(sd) = crate::winsys::SecDesc::from_sddl("D:(A;;GA;;;SY)(A;;GA;;;BA)") else {
+        crate::applog::log("Мьютекс авторежима: дескриптор безопасности не создан");
+        return None;
+    };
+    let sa = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: имя с нулём, sa и дескриптор живут до конца вызова
+    let h = unsafe { CreateMutexW(&sa, 0, crate::winsys::wide(r"Global\RCF_auto").as_ptr()) };
+    if h.is_null() {
+        crate::applog::log(&format!("Мьютекс авторежима не открыт: {}", std::io::Error::last_os_error()));
+        return None;
+    }
+    // SAFETY: хэндл валиден
+    match unsafe { WaitForSingleObject(h, wait_ms) } {
+        WAIT_OBJECT_0 | WAIT_ABANDONED => Some(AutoLock(h)),
+        _ => {
+            // SAFETY: хэндл наш, закрываем один раз
+            unsafe { CloseHandle(h) };
+            None
+        }
+    }
 }
 
 /// Точка входа `--auto` / `--auto-logon`: мьютекс, настоящая система, журнал.
 pub fn run_auto(trigger: AutoTrigger) -> i32 {
-    use crate::winsys::wide;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
     let log = &mut |l: &str| crate::applog::log(l);
-    // SAFETY: имя с нулём; хэндл держим до конца запуска
-    let m = unsafe { CreateMutexW(std::ptr::null(), 0, wide(r"Global\RCF_auto").as_ptr()) };
-    // SAFETY: GetLastError сразу после CreateMutexW
-    if m.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        log("Авторежим уже идёт, этот запуск пропущен");
-        // SAFETY: хэндл наш, закрываем один раз
-        if !m.is_null() { unsafe { CloseHandle(m) }; }
+    // вход не теряем: ждём до 10 минут; ежедневный при занятом мьютексе пропускается
+    let wait = if trigger == AutoTrigger::Logon { 600_000 } else { 0 };
+    let Some(_lock) = auto_lock(wait) else {
+        log("Авторежим: другой запуск RCF ещё идёт (или мьютекс недоступен), этот пропущен");
+        return 0;
+    };
+    let s = Settings::load();
+    if !s.auto {
+        log("Авторежим выключен в настройках, ничего не делаю");
         return 0;
     }
-    let s = Settings::load();
-    let rc = if !s.auto {
-        log("Авторежим выключен в настройках, ничего не делаю");
-        0
-    } else {
-        let root = Path::new(r"K:\");
-        let now = || time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        let loaded_only = trigger == AutoTrigger::Logon;
-        let mut load = || crate::world::load_world(root, now(), loaded_only, &mut |l| crate::applog::log(l));
-        let mut eff = crate::ops::RealEffects::new();
-        match trigger {
-            AutoTrigger::Daily => run_daily_with(&s, &mut load, &mut eff, log,
-                &mut |der| crate::revoke::check(der, 15000) == crate::revoke::Revocation::Revoked),
-            AutoTrigger::Logon => run_logon_with(&mut load, &mut eff, log),
-        }
-    };
-    // SAFETY: хэндл наш, закрываем один раз
-    unsafe { CloseHandle(m) };
-    rc
+    let root = Path::new(r"K:\");
+    let now = || time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let loaded_only = trigger == AutoTrigger::Logon;
+    let mut load = || crate::world::load_world(root, now(), loaded_only, &mut |l| crate::applog::log(l));
+    let mut eff = crate::ops::RealEffects::new();
+    match trigger {
+        AutoTrigger::Daily => run_daily_with(&s, &mut load, &mut eff, log,
+            &mut |der| crate::revoke::check(der, 15000) == crate::revoke::Revocation::Revoked),
+        AutoTrigger::Logon => run_logon_with(&mut load, &mut eff, log),
+    }
 }

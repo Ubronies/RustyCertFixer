@@ -6,6 +6,7 @@ use rcf::naming::container_name;
 use rcf::ops::{Effects, World};
 use rcf::profiles::Profile;
 use rcf::settings::Settings;
+use rcf::world::LoadError;
 use rcf::store::{ProvInfo, StoredCert};
 use std::collections::HashSet;
 use std::fs;
@@ -40,6 +41,7 @@ fn world(root: &Path, stores: Vec<StoredCert>, vol: Option<&str>) -> World {
         gost_only: false,
         k_volume: vol.map(Into::into),
         profiles: vec![Profile { sid: S1.into(), path: root.join("profile") }],
+        incomplete: vec![],
     }
 }
 
@@ -155,10 +157,10 @@ fn daily_without_volume_skips_install() {
 fn daily_without_k_returns_0() {
     let mut f = Fake { root: PathBuf::from(r"Z:\nope"), calls: vec![], fail_add: false };
     let mut log = vec![];
-    let rc = run_daily_with(&settings(true), &mut || Err("нет диска K".into()), &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+    let rc = run_daily_with(&settings(true), &mut || Err(LoadError::NoK), &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
     assert_eq!(rc, 0);
     assert!(f.calls.is_empty());
-    assert!(log.iter().any(|l| l.contains("нет диска K")), "{log:#?}");
+    assert!(log.iter().any(|l| l.contains("K")), "{log:#?}");
 }
 
 #[test]
@@ -178,6 +180,41 @@ fn logon_installs_for_loaded_profiles_and_reports_failure() {
     assert_eq!(rc, 1);
 
     let mut f = fake(r);
-    let rc = run_logon_with(&mut || Err("нет диска K".into()), &mut f, &mut |_| {});
+    let rc = run_logon_with(&mut || Err(LoadError::NoK), &mut f, &mut |_| {});
     assert_eq!(rc, 0);
+}
+
+#[test]
+fn daily_skips_delete_when_world_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "exp.000", "exp", EXPIRED);
+    let mut f = fake(r);
+    let mut log = vec![];
+    let rc = run_daily_with(&settings(true), &mut || Ok(World { incomplete: vec!["профиль Иванов".into()], ..world(r, vec![], Some(VOL)) }),
+        &mut f, &mut |l| log.push(l.to_string()), &mut |_| false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert!(r.join("exp.000").is_dir());
+    assert!(f.calls.is_empty(), "{:?}", f.calls);
+    assert!(log.iter().any(|l| l.contains("Удаление истёкших пропущено") && l.contains("профиль Иванов")), "{log:#?}");
+}
+
+#[test]
+fn load_errors_other_than_no_k_give_1() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "old.000", "oldname", VALID);
+    let other = || Err(LoadError::Other("реестр недоступен".into()));
+    let mut log = vec![];
+    assert_eq!(run_daily_with(&settings(false), &mut other.clone(), &mut fake(r), &mut |l| log.push(l.to_string()), &mut |_| false), 1);
+    assert!(log.iter().any(|l| l.contains("реестр недоступен")), "{log:#?}");
+    assert_eq!(run_logon_with(&mut other.clone(), &mut fake(r), &mut |_| {}), 1);
+    // первая загрузка удалась, повторная — нет
+    let mut n = 0;
+    let mut flaky = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::Other("сбой".into())) } };
+    assert_eq!(run_daily_with(&settings(false), &mut flaky, &mut fake(r), &mut |_| {}, &mut |_| false), 1);
+    // K пропал посреди запуска — как и при первой загрузке, не ошибка
+    let mut n = 0;
+    let mut gone = || { n += 1; if n == 1 { Ok(world(r, vec![], Some(VOL))) } else { Err(LoadError::NoK) } };
+    assert_eq!(run_daily_with(&settings(false), &mut gone, &mut fake(r), &mut |_| {}, &mut |_| false), 0);
 }

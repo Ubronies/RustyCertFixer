@@ -40,6 +40,8 @@ pub struct World {
     pub k_volume: Option<String>,
     /// Профили из `profiles::list()`: для подписей в `describe` (папка профиля вместо SID).
     pub profiles: Vec<crate::profiles::Profile>,
+    /// Что при чтении пропущено (занятый куст профиля, хранилище компьютера). Непусто — удаление не делается.
+    pub incomplete: Vec<String>,
 }
 
 pub const LOCAL_MACHINE: &str = "LocalMachine";

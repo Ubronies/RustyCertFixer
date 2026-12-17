@@ -41,6 +41,7 @@ fn world(root: &Path, stores: Vec<(&str, Vec<StoredCert>)>) -> World {
         gost_only: false,
         k_volume: Some(r"FAT12\TESTVOL_X".into()),
         profiles: vec![],
+        incomplete: vec![],
     }
 }
 

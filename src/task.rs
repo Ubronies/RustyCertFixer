@@ -66,16 +66,19 @@ fn create(name: &str, xml: &str) -> Result<(), String> {
     r.map_err(|e| format!("задача «{name}» не создана: {e}"))
 }
 
+/// Задача зарегистрирована: её файл есть в `%System32%\Tasks` (не зависит от языка сообщений schtasks).
+fn exists(name: &str) -> bool { crate::winsys::system_dir().join("Tasks").join(name).exists() }
+
 fn delete(name: &str) -> Result<(), String> {
     match schtasks(&["/Delete", "/TN", name, "/F"]) {
         Ok(()) => Ok(()),
-        // задачи и так нет — это не ошибка (проверка через /Query, текст ошибки зависит от языка)
-        Err(_) if schtasks(&["/Query", "/TN", name]).is_err() => Ok(()),
+        Err(_) if !exists(name) => Ok(()), // задачи и так не было
         Err(e) => Err(format!("задача «{name}» не удалена: {e}")),
     }
 }
 
 /// true — создать (заменить) обе задачи с путём текущего exe; false — удалить обе.
+/// Если вторая не создалась, первая удаляется: авторежим не остаётся включённым наполовину.
 pub fn task_set(enabled: bool) -> Result<(), String> {
     if !enabled {
         let (a, b) = (delete(DAILY), delete(LOGON));
@@ -84,6 +87,8 @@ pub fn task_set(enabled: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("путь к программе не определён: {e}"))?;
     let exe = exe.to_string_lossy();
     create(DAILY, &daily_xml(&exe))?;
-    create(LOGON, &logon_xml(&exe))
+    create(LOGON, &logon_xml(&exe)).map_err(|e| match delete(DAILY) {
+        Ok(()) => e,
+        Err(d) => format!("{e}; откат не удался: {d}"),
+    })
 }
-

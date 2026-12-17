@@ -12,8 +12,14 @@ fn settings_defaults_and_broken_file() {
     s.save_to(&p).unwrap();
     assert_eq!(Settings::load_from(&p), s);
 
+    assert!(!p.with_extension("toml.tmp").exists(), "временный файл остался");
+
     fs::write(&p, "auto = [не toml").unwrap();
     assert_eq!(Settings::load_from(&p), Settings::default());
+    let (s, err) = Settings::read(&p);
+    assert_eq!(s, Settings::default());
+    assert!(err.is_some(), "битый файл должен попасть в журнал");
+    assert!(Settings::read(&t.path().join("нет.toml")).1.is_none(), "нет файла — не ошибка");
 
     // старый файл без новых ключей: недостающие берутся по умолчанию
     fs::write(&p, "auto = true\n").unwrap();

@@ -16,20 +16,28 @@ fn file_date(name: &str) -> Option<Date> {
     Date::parse(d, format_description!("[year]-[month]-[day]")).ok()
 }
 
-/// Дата-время по местному времени + строка; при первом вызове в процессе — чистка старых файлов.
+/// Дата-время по местному времени + строка; при смене даты (и первом вызове) — чистка старых файлов.
 pub fn log(line: &str) {
-    static ROTATED: std::sync::Once = std::sync::Once::new();
+    static ROTATED: std::sync::Mutex<Option<Date>> = std::sync::Mutex::new(None);
     let (d, t) = (dir(), now());
-    ROTATED.call_once(|| rotate(&d, t));
+    if let Ok(mut last) = ROTATED.lock() && *last != Some(t.date()) {
+        *last = Some(t.date());
+        rotate(&d, t);
+    }
     log_to(&d, t, line);
 }
+
+/// Папка журнала или её родитель — ссылка: туда не пишем и там не удаляем.
+fn unsafe_dir(dir: &Path) -> bool { crate::winsys::is_reparse(dir) || dir.parent().is_some_and(crate::winsys::is_reparse) }
 
 pub fn log_to(dir: &Path, now: OffsetDateTime, line: &str) {
     let (Ok(day), Ok(stamp)) = (
         now.format(format_description!("[year]-[month]-[day]")),
         now.format(format_description!("[year]-[month]-[day] [hour]:[minute]:[second]")),
     ) else { return };
+    if unsafe_dir(dir) { return; }
     let _ = std::fs::create_dir_all(dir);
+    if unsafe_dir(dir) { return; }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("rcf-{day}.log"))) {
         let _ = writeln!(f, "{stamp} {line}");
     }
@@ -38,6 +46,7 @@ pub fn log_to(dir: &Path, now: OffsetDateTime, line: &str) {
 /// Удаляет `rcf-ГГГГ-ММ-ДД.log` старше 90 дней по дате в имени (не по mtime).
 pub fn rotate(dir: &Path, now: OffsetDateTime) {
     let Some(cutoff) = now.date().checked_sub(Duration::days(KEEP_DAYS)) else { return };
+    if unsafe_dir(dir) { return; }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         if file_date(&e.file_name().to_string_lossy()).is_some_and(|d| d < cutoff) {

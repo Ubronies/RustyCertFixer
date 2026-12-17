@@ -133,9 +133,11 @@ mod tests {
 }
 
 /// `<ProgramData>\RCF` через SHGetKnownFolderPath, без доверия переменным окружения.
+/// При первом обращении в процессе папка создаётся и получает защищённые права (см. `secure_dir`).
 pub fn rcf_data_dir() -> PathBuf {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
+    static SECURED: std::sync::Once = std::sync::Once::new();
     let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
     // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
     let base = unsafe {
@@ -144,5 +146,58 @@ pub fn rcf_data_dir() -> PathBuf {
         CoTaskMemFree(p as *const _);
         s
     };
-    PathBuf::from(if base.is_empty() { r"C:\ProgramData".into() } else { base }).join("RCF")
+    let dir = PathBuf::from(if base.is_empty() { r"C:\ProgramData".into() } else { base }).join("RCF");
+    SECURED.call_once(|| { let _ = secure_dir(&dir); });
+    dir
+}
+
+/// Ссылка (junction, symlink): по ней не пишем и права не ставим — увела бы в чужую папку.
+pub fn is_reparse(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & 0x400 != 0) // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+/// Дескриптор безопасности из SDDL; освобождается при Drop.
+pub struct SecDesc(pub windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+impl SecDesc {
+    pub fn from_sddl(sddl: &str) -> Option<SecDesc> {
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: строка с нулём, sd — выходной параметр (LocalAlloc, освобождается в Drop)
+        let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } != 0;
+        ok.then_some(SecDesc(sd))
+    }
+}
+
+impl Drop for SecDesc {
+    fn drop(&mut self) {
+        // SAFETY: память выделена ConvertStringSecurityDescriptorToSecurityDescriptorW
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
+/// Папка с настройками и журналом: владелец — Администраторы, права только SYSTEM и
+/// Администраторам (полные) и Пользователям (чтение), без наследования сверху. Уже
+/// существующей папке права ставятся заново. Ссылку не трогаем.
+pub fn secure_dir(dir: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if is_reparse(dir) { return Err(format!("{} — ссылка, права не ставлю", dir.display())); }
+    let sd = SecDesc::from_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)").ok_or("SDDL не разобран")?;
+    let (mut owner, mut dacl) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let (mut present, mut defaulted) = (0, 0);
+    // SAFETY: sd валиден, выходные указатели смотрят внутрь sd и живут, пока жив sd
+    let rc = unsafe {
+        GetSecurityDescriptorOwner(sd.0, &mut owner, &mut defaulted);
+        GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted);
+        SetNamedSecurityInfoW(wide(&dir.to_string_lossy()).as_ptr(), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner, std::ptr::null_mut(), dacl, std::ptr::null())
+    };
+    if rc == 0 { Ok(()) } else { Err(format!("права на {} не заданы (код {rc})", dir.display())) }
 }

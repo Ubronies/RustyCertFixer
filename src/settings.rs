@@ -18,15 +18,42 @@ impl Default for Settings {
 fn path() -> PathBuf { crate::winsys::rcf_data_dir().join("settings.toml") }
 
 impl Settings {
-    pub fn load() -> Settings { Self::load_from(&path()) }
-    pub fn save(&self) -> std::io::Result<()> { self.save_to(&path()) }
+    /// Битый файл — умолчания и строка в журнале.
+    pub fn load() -> Settings {
+        let p = path();
+        let (s, err) = Self::read(&p);
+        if let Some(e) = err { crate::applog::log(&format!("Настройки {} не прочитаны, беру умолчания: {e}", p.display())); }
+        s
+    }
 
-    pub fn load_from(p: &Path) -> Settings {
-        std::fs::read_to_string(p).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = path();
+        if p.parent().is_some_and(crate::winsys::is_reparse) {
+            return Err(std::io::Error::other("папка настроек — ссылка, не пишу"));
+        }
+        self.save_to(&p)
+    }
+
+    pub fn load_from(p: &Path) -> Settings { Self::read(p).0 }
+
+    /// Настройки и ошибка разбора (нет файла — не ошибка).
+    pub fn read(p: &Path) -> (Settings, Option<String>) {
+        let text = match std::fs::read(p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
+            Err(e) => return (Settings::default(), Some(e.to_string())),
+        };
+        match std::str::from_utf8(&text).map_err(|e| e.to_string()).and_then(|t| toml::from_str(t).map_err(|e| e.to_string())) {
+            Ok(s) => (s, None),
+            Err(e) => (Settings::default(), Some(e)),
+        }
     }
 
     pub fn save_to(&self, p: &Path) -> std::io::Result<()> {
         if let Some(d) = p.parent() { std::fs::create_dir_all(d)?; }
-        std::fs::write(p, toml::to_string(self).map_err(std::io::Error::other)?)
+        // через временный файл: сбой посреди записи не оставит битые настройки
+        let tmp = p.with_extension("toml.tmp");
+        std::fs::write(&tmp, toml::to_string(self).map_err(std::io::Error::other)?)?;
+        std::fs::rename(&tmp, p)
     }
 }

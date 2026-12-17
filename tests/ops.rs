@@ -48,6 +48,7 @@ fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredC
         gost_only: false,
         k_volume: Some(VOL.into()),
         profiles: vec![],
+        incomplete: vec![],
     }
 }
 
