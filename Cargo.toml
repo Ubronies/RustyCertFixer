@@ -20,6 +20,7 @@ sha1 = "0.11.0"
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "accessibility", "backend-winit", "renderer-software", "renderer-femtovg", "unstable-winit-030"] }
 time = { version = "0.3", features = ["macros", "formatting", "parsing"] }
 x509-parser = "0.18.1"
+zip = { version = "9.9.0", default-features = false }
 
 [dependencies.windows-sys]
 version = "0.59"

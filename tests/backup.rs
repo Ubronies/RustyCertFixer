@@ -1,0 +1,91 @@
+use rcf::backup::*;
+use std::fs;
+use std::io::Read;
+use time::macros::datetime;
+
+const NOW: time::OffsetDateTime = datetime!(2026-12-17 03:00:04 +3);
+
+fn read_zip(p: &std::path::Path) -> Vec<(String, zip::CompressionMethod, Vec<u8>)> {
+    let mut z = zip::ZipArchive::new(fs::File::open(p).unwrap()).unwrap();
+    (0..z.len()).map(|i| {
+        let mut f = z.by_index(i).unwrap();
+        let mut v = vec![];
+        f.read_to_end(&mut v).unwrap();
+        (f.name().unwrap().to_string(), f.compression(), v)
+    }).collect()
+}
+
+#[test]
+fn name_format() {
+    let root = tempfile::tempdir().unwrap();
+    let b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    let p = b.finish("m").unwrap();
+    assert_eq!(p, root.path().join("_RCF/backup/2026-12-17_030004_auto.zip"));
+}
+
+#[test]
+fn same_second_gets_suffix() {
+    let root = tempfile::tempdir().unwrap();
+    let p1 = Backup::begin(root.path(), "auto", NOW).unwrap().finish("a").unwrap();
+    let p2 = Backup::begin(root.path(), "auto", NOW).unwrap().finish("b").unwrap();
+    let p3 = Backup::begin(root.path(), "auto", NOW).unwrap().finish("c").unwrap();
+    assert!(p1.ends_with("2026-12-17_030004_auto.zip"));
+    assert!(p2.ends_with("2026-12-17_030004_auto_2.zip"));
+    assert!(p3.ends_with("2026-12-17_030004_auto_3.zip"));
+    assert_eq!(read_zip(&p1)[0].2, b"a");
+}
+
+#[test]
+fn zip_is_stored_and_verified() {
+    let root = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let k = src.path().join("ключ копия.000");
+    fs::create_dir_all(k.join("backup (1)")).unwrap();
+    fs::write(k.join("header.key"), vec![7u8; 5000]).unwrap();
+    fs::write(k.join("name.key"), b"abc").unwrap();
+    fs::write(k.join("backup (1)").join("old.backup"), b"old").unwrap();
+    let mut b = Backup::begin(root.path(), "delete", NOW).unwrap();
+    b.add_dir(&k, "keys/ключ копия.000").unwrap();
+    b.add_bytes("extra.bin", &[1, 2, 3]).unwrap();
+    let p = b.finish("манифест").unwrap();
+    let e = read_zip(&p);
+    assert!(e.iter().all(|(_, m, _)| *m == zip::CompressionMethod::Stored));
+    let get = |n: &str| e.iter().find(|x| x.0 == n).unwrap_or_else(|| panic!("нет {n}")).2.clone();
+    assert_eq!(get("keys/ключ копия.000/header.key"), vec![7u8; 5000]);
+    assert_eq!(get("keys/ключ копия.000/name.key"), b"abc");
+    assert_eq!(get("keys/ключ копия.000/backup (1)/old.backup"), b"old");
+    assert_eq!(get("extra.bin"), [1, 2, 3]);
+    assert_eq!(get("manifest.txt"), "манифест".as_bytes());
+}
+
+#[test]
+fn finish_fails_on_corruption() {
+    let root = tempfile::tempdir().unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    b.add_bytes("a.bin", b"UNIQUE-PAYLOAD-123").unwrap();
+    let r = b.finish_with_tamper("m", |p| {
+        let mut d = fs::read(p).unwrap();
+        let at = d.windows(18).position(|w| w == b"UNIQUE-PAYLOAD-123").unwrap();
+        d[at] ^= 0xFF;
+        fs::write(p, d).unwrap();
+    });
+    assert!(r.is_err());
+    assert_eq!(fs::read_dir(root.path().join("_RCF/backup")).unwrap().count(), 0);
+}
+
+#[test]
+fn add_dir_missing_is_err() {
+    let root = tempfile::tempdir().unwrap();
+    let mut b = Backup::begin(root.path(), "auto", NOW).unwrap();
+    assert!(b.add_dir(&root.path().join("нет такой"), "x").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn export_reg_writes_utf16() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("c.reg");
+    export_reg(r"HKCU\Console", &out).unwrap();
+    assert_eq!(&fs::read(&out).unwrap()[..2], &[0xFF, 0xFE]);
+    assert!(export_reg(r"HKCU\Нет\Такого\Ключа", &d.path().join("x.reg")).is_err());
+}
