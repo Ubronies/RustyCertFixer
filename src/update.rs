@@ -78,14 +78,14 @@ const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-185329
 /// Запись, дозапись, удаление в папке, смена прав и владельца, GENERIC_WRITE/ALL.
 const WRITE_BITS: u32 = 0x2 | 0x4 | 0x40 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000 | 0x200_0000; // + MAXIMUM_ALLOWED
 
-/// Чистое решение по владельцу и ACE (тип, SID строкой, маска). Запрещающие (1, 10) пропускаем;
+/// Чистое решение по владельцу и ACE (тип, SID строкой, маска). Запрещающие (1, 6, 10, 12) пропускаем;
 /// любой другой тип, кроме обычного разрешающего (0), — небезопасно (закрыто по умолчанию).
 pub fn dir_verdict(owner: &str, aces: &[(u8, String, u32)]) -> Result<(), String> {
     let ok = |sid: &str| matches!(sid, "S-1-5-32-544" | "S-1-5-18" | "S-1-3-0") || sid == TRUSTED_INSTALLER;
     if !ok(owner) || owner == "S-1-3-0" { return Err(format!("владелец {owner}, не Администраторы")); }
     for (ty, sid, mask) in aces {
         match ty {
-            1 | 10 => {}
+            1 | 6 | 10 | 12 => {} // запрещающие (в т.ч. объектные)
             0 if mask & WRITE_BITS == 0 || ok(sid) => {}
             0 => return Err(format!("{sid} может писать")),
             t => return Err(format!("ACE неизвестного типа {t}")),
@@ -101,6 +101,13 @@ pub fn under_root(path: &Path, root: &Path) -> bool {
     let lower = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
     let (p, r) = (lower(path), lower(root));
     !r.is_empty() && p.len() > r.len() && p[..r.len()] == r[..]
+}
+
+/// Папки от `root` (не включая) до `dir` (включая), сверху вниз.
+pub fn dirs_between(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = dir.ancestors().take_while(|a| under_root(a, root)).map(Path::to_path_buf).collect();
+    v.reverse();
+    v
 }
 
 fn program_files() -> Result<PathBuf, String> {
@@ -126,7 +133,7 @@ pub fn trusted_exe() -> Result<PathBuf, String> {
     let check = || -> Result<(), String> {
         let root = program_files()?;
         if !under_root(&exe, &root) { return Err(format!("{} вне {}", exe.display(), root.display())); }
-        acl_safe(exe.parent().ok_or("у exe нет папки")?)?;
+        for d in dirs_between(&root, exe.parent().ok_or("у exe нет папки")?) { acl_safe(&d)?; }
         acl_safe(&exe)
     };
     check().map_err(|e| format!("{MOVE_HINT}: {e}"))?;
@@ -166,6 +173,9 @@ pub fn acl_safe(dir: &Path) -> Result<(), String> {
                 if GetAce(dacl, i, &mut ace) == 0 { return Err("список доступа не прочитан".to_string()); }
                 let a = ace as *const ACCESS_ALLOWED_ACE;
                 let ty = (*a).Header.AceType;
+                if matches!(ty, 6 | 12) { continue; }
+                // раскладка с SID известна только у типов 0, 1, 10: остальные не разбираем, вердикт откажет
+                if !matches!(ty, 0 | 1 | 10) { allow.push((ty, String::new(), 0)); continue; }
                 let sid = sid_str((&(*a).SidStart as *const u32).cast_mut().cast()).ok_or("SID не разобран")?;
                 allow.push((ty, sid, (*a).Mask));
             }
@@ -179,6 +189,7 @@ pub fn acl_safe(dir: &Path) -> Result<(), String> {
 
 /// GET по https через WinHTTP (прокси системы, редиректы сам). Тело не больше `max` байт.
 fn https_get(url: &str, max: usize, deadline: std::time::Instant) -> Result<Vec<u8>, String> {
+    if std::time::Instant::now() > deadline { return Err("загрузка длится дольше 5 минут".into()); }
     use windows_sys::Win32::Networking::WinHttp::*;
     let rest = url.strip_prefix("https://").ok_or("только https")?;
     let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
@@ -339,7 +350,8 @@ mod tests {
         // запрещающие пропускаются, даже с маской записи
         assert!(dir_verdict(ba, &[ace(1, "S-1-1-0", 0x1f01ff), ace(10, "S-1-1-0", 0x1f01ff)]).is_ok());
         // ACE других типов (callback, object, ...) — закрыто по умолчанию
-        for t in [2u8, 4, 5, 7, 9, 11] { assert!(dir_verdict(ba, &[ace(t, "S-1-5-18", 0)]).is_err(), "тип {t}"); }
+        for t in [6u8, 12] { assert!(dir_verdict(ba, &[ace(t, "S-1-1-0", 0x1f01ff)]).is_ok(), "тип {t}"); }
+        for t in [2u8, 4, 5, 7, 9, 11, 13, 200] { assert!(dir_verdict(ba, &[ace(t, "S-1-5-18", 0)]).is_err(), "тип {t}"); }
     }
 
     #[test]
@@ -359,6 +371,15 @@ mod tests {
         assert!(!under_root(Path::new(r"C:\Program Files\..\Users\u\rcf.exe"), root), "..");
         assert!(!under_root(root, root));
         assert!(!under_root(Path::new(r"D:\Program Files\RCF\rcf.exe"), root));
+    }
+
+    #[test]
+    fn dirs_between_walks_every_level() {
+        let root = Path::new(r"C:\Program Files");
+        let got = dirs_between(root, Path::new(r"C:\Program Files\Vendor\RCF"));
+        assert_eq!(got, [PathBuf::from(r"C:\Program Files\Vendor"), PathBuf::from(r"C:\Program Files\Vendor\RCF")]);
+        assert!(dirs_between(root, root).is_empty());
+        assert!(dirs_between(root, Path::new(r"C:\Users\u")).is_empty());
     }
 
     #[test]

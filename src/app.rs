@@ -610,7 +610,10 @@ pub fn run(demo: Option<(World, RevCache)>) {
     ui.window().on_close_requested(move || {
         let ui = weak.unwrap();
         // чтение и проверки можно бросить; меняющую работу — нет
-        if with(|s| s.mutating) || UPDATING.load(std::sync::atomic::Ordering::SeqCst) {
+        if UPDATING.load(std::sync::atomic::Ordering::SeqCst) {
+            show(&ui, "Идёт обновление RCF, подождите", true);
+            slint::CloseRequestResponse::KeepWindowShown
+        } else if with(|s| s.mutating) {
             show(&ui, "Дождитесь окончания операции: она меняет ключи", true);
             slint::CloseRequestResponse::KeepWindowShown
         } else {
