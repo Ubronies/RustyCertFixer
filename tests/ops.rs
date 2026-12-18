@@ -913,3 +913,38 @@ fn install_of_key_cryptopro_cannot_open_makes_no_zip() {
     assert!(execute_with(&w, &plan_install(&w), "install", &mut |_| {}, &mut fake).unwrap_err().contains("ничего не менялось"));
     assert!(!r.join("_RCF").exists());
 }
+
+/// Действует хоть один из двух сертификатов контейнера — ключ остаётся, в плане и перед самим удалением.
+#[test]
+fn second_cert_in_header_protects_the_key() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let (dead, live) = (make_cert(Spec { not_after: EXPIRED, ..Spec::default() }), make_cert(Spec { not_after: VALID, ..Spec::default() }));
+    for (folder, a, b) in [("a.000", &dead, &live), ("b.000", &live, &dead)] {
+        mk(r, folder, folder, a);
+        let h = r.join(folder).join("header.key");
+        fs::write(&h, [fs::read(&h).unwrap(), b.clone()].concat()).unwrap();
+    }
+    let mut w = world(r, scan(r).unwrap(), vec![]);
+    // действующий ещё и отозван — лишние обе папки
+    w.revoked = [parse_der(&live).unwrap().thumbprint].into();
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}).len(), 2);
+    w.revoked.clear();
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![]);
+    let a = [Action::DeleteDir { dir: r.join("a.000") }];
+    assert!(execute_with(&w, &a, "delete", &mut |_| {}, &mut Fake::new(r)).is_err());
+    assert!(r.join("a.000").is_dir());
+}
+
+#[test]
+fn key_with_unreadable_name_is_not_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "a.000", "a", &make_cert(Spec { not_after: EXPIRED, ..Spec::default() }));
+    fs::write(r.join("a.000").join("name.key"), b"?").unwrap();
+    // ссылка есть, но по имени её не узнать
+    let w = world(r, scan(r).unwrap(), vec![(S1, vec![stored(cert(VALID, 7), &reader_fqcn(r, "a"))])]);
+    let mut log = vec![];
+    assert_eq!(plan_delete_expired(&w, &mut |s| log.push(s.to_string())), vec![]);
+    assert!(log.iter().any(|l| l.contains("a.000") && l.contains("имя")), "{log:?}");
+}

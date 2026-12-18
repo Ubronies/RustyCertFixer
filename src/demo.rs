@@ -82,6 +82,7 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
             key_not_after: k.key_to.map(day),
             gost: true,
             key_alg: k.alg,
+            also: vec![],
         };
         Container { dir: root.join(k.folder), folder: k.folder.into(), name: k.name.into(), complete: k.complete, cert: Some(ci), cert_from_cer: k.from_cer }
     }).collect();
@@ -111,7 +112,7 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
         let ci = CertInfo {
             der: vec![], thumbprint: [t; 20], cn: cn.into(), surname: Some(sn.into()), given: Some(given.into()), org: Some(org.into()),
             inn: Some(inn(t)), inn_le: None, kpp: None, snils: None, serial_hex: format!("01D7{t:02X}C0FFEE00000000000000000000000000{t:02X}"),
-            issuer_cn: "УЦ «Пример»".into(), not_before: day(from), not_after: day(to), key_not_after: None, gost: true, key_alg: KeyAlg::Gost2012_256,
+            issuer_cn: "УЦ «Пример»".into(), not_before: day(from), not_after: day(to), key_not_after: None, gost: true, key_alg: KeyAlg::Gost2012_256, also: vec![],
         };
         let prov = ProvInfo { container: format!(r"\\.\FAT12_K\old_{t}"), prov_name: "Crypto-Pro".into(), prov_type: 80, key_spec: 1 };
         for l in locs { stores[l].1.push(StoredCert { cert: ci.clone(), prov: Some(prov.clone()) }); }

@@ -10,11 +10,13 @@ pub struct Spec {
     pub unstructured: Option<&'static str>,
     /// Ключ ГОСТ 2012-256: только такие сертификаты программа и берёт в работу.
     pub gost: bool,
+    /// Сертификат удостоверяющего центра.
+    pub ca: bool,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { not_after: datetime!(2038-04-28 0:00 UTC), key_period_end: None, unstructured: None, gost: true }
+        Spec { not_after: datetime!(2038-04-28 0:00 UTC), key_period_end: None, unstructured: None, gost: true, ca: false }
     }
 }
 
@@ -39,6 +41,7 @@ pub fn make_cert(spec: Spec) -> Vec<u8> {
     p.distinguished_name = dn;
     p.not_before = datetime!(2023-04-28 0:00 UTC);
     p.not_after = spec.not_after;
+    if spec.ca { p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained); }
     p.serial_number = Some(SerialNumber::from(vec![0x12, 0xAB, 0xCD]));
     if let Some(end) = spec.key_period_end {
         // SEQUENCE { [1] IMPLICIT GeneralizedTime }

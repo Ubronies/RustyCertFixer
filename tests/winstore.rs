@@ -180,9 +180,15 @@ fn user_certs_live_in_profile_files() {
     let file = g.dir().join("Certificates").join(c.thumbprint.iter().map(|b| format!("{b:02X}")).collect::<String>());
     assert!(file.is_file());
     assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "x");
-    let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
-    assert!(list(&loc).is_err(), "Windows молча пропускает занятый файл");
-    drop(hold);
+    // Windows молча пропускает файл, который занят или открыт кем-то на запись, и испорченный
+    for (write, share) in [(false, 0), (true, 7)] {
+        let hold = std::fs::OpenOptions::new().read(true).write(write).share_mode(share).open(&file).unwrap();
+        assert!(list(&loc).is_err(), "{write} {share}");
+        drop(hold);
+    }
+    std::fs::write(g.dir().join("Certificates").join("0".repeat(40)), b"junk").unwrap();
+    assert!(list(&loc).err().unwrap().contains(&"0".repeat(40)));
+    std::fs::remove_file(g.dir().join("Certificates").join("0".repeat(40))).unwrap();
     // как в README: файл из копии, положенный обратно, возвращает сертификат со ссылкой на ключ
     let copy = std::fs::read(&file).unwrap();
     remove(&loc, &c.thumbprint).unwrap();
@@ -191,28 +197,37 @@ fn user_certs_live_in_profile_files() {
     assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "x");
 }
 
+/// Путь задаёт сам пользователь, а ходит по нему SYSTEM: только внутри профиля и без ссылок. Иначе — «не прочитано».
 #[test]
-fn my_dir_follows_redirected_appdata() {
+fn my_dir_stays_inside_the_profile() {
     let g = Scratch::new("appdata");
     let home = g.files.path();
     let my = |base: &std::path::Path| base.join(r"Microsoft\SystemCertificates\My");
+    assert!(profiles::my_dir(g.key.0, home).is_err(), "AppData нет на месте");
+    std::fs::create_dir_all(home.join(r"AppData\Roaming")).unwrap();
     assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(&home.join(r"AppData\Roaming")));
     let k = rcf::winsys::reg_create(g.key.0, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", KEY_ALL_ACCESS).unwrap();
-    let set = |v: &str| {
+    let dir = |v: &str| {
         let w = rcf::winsys::wide(v);
         // SAFETY: раздел открыт, размер в байтах верный
         assert_eq!(unsafe { windows_sys::Win32::System::Registry::RegSetValueExW(k.0, rcf::winsys::wide("AppData").as_ptr(), 0, 2, w.as_ptr() as *const u8, w.len() as u32 * 2) }, 0);
+        profiles::my_dir(g.key.0, home)
     };
-    set(r"%UserProfile%\Moved");
-    assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(&home.join("Moved")));
+    let h = home.to_string_lossy().to_uppercase();
+    std::fs::create_dir(home.join("Moved")).unwrap();
+    assert_eq!(dir(r"%UserProfile%\Moved").unwrap(), my(&home.join("Moved")));
+    assert_eq!(dir(&format!(r"{h}\Moved")).unwrap(), my(&home.join("Moved")));
     let other = tempfile::tempdir().unwrap();
-    set(&other.path().to_string_lossy());
-    assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(other.path()));
-    // сетевая папка недоступна или в пути чужая переменная — профиль не прочитан, а не «пусто»
-    set(&other.path().join("нет").to_string_lossy());
-    assert!(profiles::my_dir(g.key.0, home).is_err());
-    set(r"%USERPROFILE%\%USERNAME%");
-    assert!(profiles::my_dir(g.key.0, home).is_err());
+    let up = format!(r"%USERPROFILE%\..\{}", other.path().file_name().unwrap().to_string_lossy());
+    assert!(other.path().is_dir());
+    for bad in [&*other.path().to_string_lossy(), &up, &up.replace('\\', "/").replacen('/', "\\", 1), r"\\127.0.0.1\нет\AppData", r"%USERPROFILE%\%USERNAME%", &format!("{h}2\\Moved"), ""] {
+        assert!(dir(bad).is_err(), "{bad}");
+    }
+    // ссылка внутри профиля увела бы запись в чужую папку
+    std::fs::create_dir_all(my(home).parent().unwrap()).unwrap();
+    let link = std::process::Command::new(rcf::winsys::system_dir().join("cmd.exe")).args(["/c", "mklink", "/J"]).arg(my(home)).arg(other.path()).output().unwrap();
+    assert!(link.status.success());
+    assert!(dir("%USERPROFILE%").is_err());
 }
 
 /// Как в README: сертификат, который лежит в реестре («Локальный компьютер», старые профили), возвращается вместе со

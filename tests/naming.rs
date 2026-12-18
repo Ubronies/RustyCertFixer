@@ -9,7 +9,7 @@ fn cert(cn: &str, sn: Option<&str>, g: Option<&str>, org: Option<&str>, until: t
         surname: sn.map(Into::into), given: g.map(Into::into), org: org.map(Into::into),
         inn: None, inn_le: None, kpp: None, snils: None, serial_hex: String::new(), issuer_cn: String::new(),
         not_before: datetime!(2025-01-01 0:00 UTC), not_after: until, key_not_after: None,
-        gost: true, key_alg: KeyAlg::Gost2012_256,
+        gost: true, key_alg: KeyAlg::Gost2012_256, also: vec![],
     }
 }
 fn none() -> HashSet<String> { HashSet::new() }

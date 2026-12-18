@@ -68,8 +68,10 @@ pub fn volume_of(unique: &str) -> Option<String> {
 enum Target { KName(String), KFolder(String), Reg(String), Foreign }
 
 impl World {
-    /// Удаляется: истёк или отзыв подтверждён (`revoked`).
-    fn dead(&self, c: &CertInfo) -> bool { c.expires() < self.now || self.revoked.contains(&c.thumbprint) }
+    /// Удаляется: истёк или отзыв подтверждён (`revoked`), и второй сертификат того же контейнера тоже.
+    fn dead(&self, c: &CertInfo) -> bool {
+        (c.expires() < self.now || self.revoked.contains(&c.thumbprint)) && c.also.iter().all(|s| self.dead(s))
+    }
 
     /// Привязка ведёт на токен, флешку, HDIMAGE или ещё куда-то не на K и не в реестр.
     pub fn foreign(&self, container: &str) -> bool { matches!(self.target(container), Target::Foreign) }
@@ -191,7 +193,12 @@ impl World {
             .map(|s| format!("{what} не удаляю: к ключу привязан действующий сертификат {}", hex(&s.cert.thumbprint)))
     }
 
-    fn keep_dir(&self, c: &Container) -> Option<String> { self.keep(&format!("папку {}", c.dir.display()), &c.name, &c.folder) }
+    fn keep_dir(&self, c: &Container) -> Option<String> {
+        let what = format!("папку {}", c.dir.display());
+        // сюда же — занятый name.key: ссылку по имени было бы не узнать
+        if c.name.is_empty() && c.dir.join("name.key").exists() { return Some(format!("{what} не удаляю: имя контейнера не прочитано")); }
+        self.keep(&what, &c.name, &c.folder)
+    }
 
     fn keep_reg(&self, r: &RegContainer) -> Option<String> {
         self.keep(&format!("контейнер в реестре {}", r.key_path), &r.name, "")

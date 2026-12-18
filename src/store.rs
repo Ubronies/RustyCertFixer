@@ -1,5 +1,6 @@
 //! Хранилище «Личное» (My): куст пользователя или локальный компьютер.
 use crate::cert::{CertInfo, KeyAlg, parse_der};
+use crate::view::thumb_hex;
 use crate::winsys::{Key, from_wide, reg_create, reg_open, wide};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -42,8 +43,7 @@ impl Drop for Store {
     }
 }
 
-/// Файлы сертификатов пользователя, как в `backup::tree`; папки нет — пусто. Занятый файл — Err: Windows молча
-/// показала бы хранилище без него.
+/// Файлы сертификатов пользователя, как в `backup::tree`; папки нет — пусто.
 pub fn cert_files(my: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
     let dir = my.join("Certificates");
     match std::fs::metadata(&dir) {
@@ -95,9 +95,10 @@ fn prov_of(ctx: *const CERT_CONTEXT) -> Option<ProvInfo> {
     }
 }
 
+/// Все сертификаты хранилища. Занятый или испорченный файл Windows молча пропускает — здесь это Err.
 pub fn list(loc: &StoreLoc) -> Result<Vec<StoredCert>, String> {
     let Some(st) = open(loc, false)? else { return Ok(vec![]) };
-    let mut out = vec![];
+    let (mut out, mut seen) = (vec![], vec![]);
     let mut ctx: *const CERT_CONTEXT = std::ptr::null();
     loop {
         // SAFETY: предыдущий контекст функция освобождает сама
@@ -105,9 +106,14 @@ pub fn list(loc: &StoreLoc) -> Result<Vec<StoredCert>, String> {
         if ctx.is_null() { break; }
         // SAFETY: контекст валиден до следующего вызова
         let der = unsafe { std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize) };
+        seen.push(crate::cert::thumbprint(der));
         if let Ok(cert) = parse_der(der) {
             out.push(StoredCert { cert, prov: prov_of(ctx) });
         }
+    }
+    if let StoreLoc::UserHive(_, my) = loc
+        && let Some(f) = cert_files(my)?.iter().find(|f| !f.2 && !seen.iter().any(|t| f.0[1..].eq_ignore_ascii_case(&thumb_hex(t)))) {
+        return Err(format!("файл сертификата занят или испорчен: {}", f.1.display()));
     }
     Ok(out)
 }

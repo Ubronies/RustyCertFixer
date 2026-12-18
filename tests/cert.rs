@@ -73,13 +73,22 @@ fn find_survives_truncated_input() {
     assert!(find_in_header(&[0x30, 0x82, 0x01]).is_none());
 }
 
-/// В контейнере с ключами обмена и подписи сертификатов два: ключ жив, пока жив хоть один.
+/// КриптоПро кладёт в header.key и цепочку УЦ: она живёт дольше, но владелец ключа — не она.
 #[test]
-fn header_with_two_certs_gives_the_longest_living() {
-    let long = make_cert(Spec::default());
-    let short = make_cert(Spec { not_after: time::macros::datetime!(2020-01-02 00:00 UTC), ..Spec::default() });
-    for (a, b) in [(&long, &short), (&short, &long)] {
-        let buf = [&[1u8; 7][..], a, &[0u8; 5], b, &[2u8; 9]].concat();
-        assert_eq!(find_in_header(&buf).unwrap().der, long);
+fn header_with_ca_chain_gives_the_owner() {
+    let owner = make_cert(Spec { not_after: time::macros::datetime!(2025-01-02 00:00 UTC), ..Spec::default() });
+    let (ca, root) = (make_cert(Spec { ca: true, ..Spec::default() }), make_cert(Spec { ca: true, ..Spec::default() }));
+    for order in [[&owner, &ca, &root], [&ca, &owner, &root]] {
+        let c = find_in_header(&order.map(|x| [&[1u8; 7][..], x].concat()).concat()).unwrap();
+        assert_eq!(c.der, owner);
+        assert!(c.also.is_empty());
     }
+}
+
+/// Ключи обмена и подписи в одном контейнере — два сертификата владельца: главный первый, второй тоже известен.
+#[test]
+fn header_with_two_owner_certs_keeps_both() {
+    let (a, b) = (make_cert(Spec::default()), make_cert(Spec { not_after: time::macros::datetime!(2025-01-02 00:00 UTC), ..Spec::default() }));
+    let c = find_in_header(&[&[1u8; 7][..], &a, &[0u8; 5], &b, &[2u8; 9]].concat()).unwrap();
+    assert_eq!((c.der, c.also.len(), &c.also[0].der), (a, 1, &b));
 }

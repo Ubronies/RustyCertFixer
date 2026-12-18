@@ -34,6 +34,8 @@ pub struct CertInfo {
     pub key_not_after: Option<OffsetDateTime>,
     pub gost: bool,
     pub key_alg: KeyAlg,
+    /// Другие сертификаты владельца из того же `header.key` (ключи обмена и подписи в одном контейнере).
+    pub also: Vec<CertInfo>,
 }
 
 impl CertInfo {
@@ -91,6 +93,9 @@ fn key_not_after(value: &[u8]) -> Option<OffsetDateTime> {
     None
 }
 
+/// SHA-1 от DER — отпечаток, под которым сертификат знает Windows.
+pub fn thumbprint(der: &[u8]) -> [u8; 20] { Sha1::digest(der).into() }
+
 pub fn parse_der(der: &[u8]) -> Result<CertInfo, String> {
     let (rest, cert) = X509Certificate::from_der(der).map_err(|e| e.to_string())?;
     if !rest.is_empty() {
@@ -117,11 +122,9 @@ pub fn parse_der(der: &[u8]) -> Result<CertInfo, String> {
         "1.2.643.2.2.19" => KeyAlg::Gost2001,
         _ => KeyAlg::Other,
     };
-    let mut thumbprint = [0u8; 20];
-    thumbprint.copy_from_slice(&Sha1::digest(der));
     Ok(CertInfo {
         der: der.to_vec(),
-        thumbprint,
+        thumbprint: thumbprint(der),
         cn: find_attr(subj, "2.5.4.3").unwrap_or_default(),
         surname: find_attr(subj, "2.5.4.4"),
         given: find_attr(subj, "2.5.4.42"),
@@ -137,12 +140,14 @@ pub fn parse_der(der: &[u8]) -> Result<CertInfo, String> {
         key_not_after: key_end,
         gost: alg.starts_with("1.2.643."),
         key_alg,
+        also: vec![],
     })
 }
 
-/// Перебор смещений `30 82 HH LL`; первый ГОСТ-сертификат, иначе первый разобравшийся.
+/// Сертификат владельца ключа: перебор смещений `30 82 HH LL`, первый ГОСТ не от УЦ, остальные такие — в `also`.
+/// Цепочку УЦ КриптоПро иногда кладёт сюда же, она живёт дольше ключа. Нет такого — первый разобравшийся.
 pub fn find_in_header(bytes: &[u8]) -> Option<CertInfo> {
-    let (mut gost, mut other): (Option<CertInfo>, _) = (None, None);
+    let (mut own, mut other) = (vec![], None);
     for i in 0..bytes.len().saturating_sub(4) {
         if bytes[i] != 0x30 || bytes[i + 1] != 0x82 {
             continue;
@@ -150,12 +155,11 @@ pub fn find_in_header(bytes: &[u8]) -> Option<CertInfo> {
         let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize + 4;
         let Some(slice) = bytes.get(i..i + len) else { continue };
         if let Ok(c) = parse_der(slice) {
-            if !c.gost {
-                other.get_or_insert(c);
-            } else if gost.as_ref().is_none_or(|g| g.expires() < c.expires()) {
-                gost = Some(c);
-            }
+            if c.gost && !X509Certificate::from_der(slice).is_ok_and(|(_, x)| x.is_ca()) { own.push(c); } else { other.get_or_insert(c); }
         }
     }
-    gost.or(other)
+    if own.is_empty() { return other; }
+    let mut first = own.remove(0);
+    first.also = own;
+    Some(first)
 }

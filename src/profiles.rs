@@ -28,8 +28,9 @@ fn expand(s: &str) -> String {
     String::from_utf16_lossy(&buf[..n - 1])
 }
 
-/// Профили пользователей: доменных и локальных (S-1-5-21-*), Entra ID (S-1-12-1-*) — с существующей папкой. Без
-/// NTUSER.DAT и без загруженного куста профиль пустой: пропускаем, иначе RegLoadKeyW создал бы этот файл.
+/// Профили пользователей: доменных и локальных (S-1-5-21-*), Entra ID (S-1-12-1-*) — без пустых:
+/// нет ни загруженного куста, ни NTUSER.DAT (RegLoadKeyW создал бы его). Диск профиля недоступен — не пустой:
+/// останется в списке и попадёт в «не прочитано».
 pub fn list() -> Vec<Profile> {
     let Ok(root) = reg_open(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", KEY_READ) else {
         return vec![];
@@ -41,26 +42,31 @@ pub fn list() -> Vec<Profile> {
             let k = reg_open(root.0, &sid, KEY_READ).ok()?;
             let path = PathBuf::from(expand(&reg_get_string(k.0, "ProfileImagePath")?));
             let no_hive = std::fs::metadata(path.join("NTUSER.DAT")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            let empty = no_hive && reg_open(HKEY_USERS, &sid, KEY_READ).is_err();
-            (path.is_dir() && !empty).then_some(Profile { sid, path })
+            let disk = path.ancestors().last().is_some_and(Path::is_dir);
+            let empty = no_hive && disk && reg_open(HKEY_USERS, &sid, KEY_READ).is_err();
+            (!empty).then_some(Profile { sid, path })
         })
         .collect()
 }
 
-/// Папка «Личного» пользователя: `<его AppData>\Microsoft\SystemCertificates\My`. AppData берём из его куста (её
-/// могли перенести, в том числе на сервер); недоступна — Err, а не «сертификатов нет».
+/// Папка «Личного» пользователя: `<его AppData>\Microsoft\SystemCertificates\My`. Где AppData, записано в его же
+/// кусте, а ходим туда мы от SYSTEM — поэтому только настоящие папки внутри профиля, без ссылок и сетевых путей:
+/// иначе пользователь направил бы запись в чужую папку. Остальное — Err: профиль не прочитан.
+/// shortcut: AppData, перенесённую на сервер или другой диск, не читаем; понадобится — читать от имени пользователя.
 pub fn my_dir(hive: HKEY, home: &Path) -> Result<PathBuf, String> {
     let raw = reg_open(hive, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", KEY_READ).ok()
         .and_then(|k| reg_get_string(k.0, "AppData")).unwrap_or_else(|| r"%USERPROFILE%\AppData\Roaming".into());
-    // свои переменные у процесса другие — раскрываем сами, чужую не угадываем
-    let data = match raw.split_at_checked(13) {
-        Some((v, rest)) if v.eq_ignore_ascii_case("%USERPROFILE%") => PathBuf::from(format!("{}{rest}", home.display())),
-        _ => PathBuf::from(&raw),
+    let after = |pre: &str| raw.split_at_checked(pre.len()).filter(|(a, _)| a.eq_ignore_ascii_case(pre)).map(|(_, b)| b);
+    let bad = |why: &str| Err(format!("папка AppData {why}: {raw}"));
+    let Some(rest) = after("%USERPROFILE%").or_else(|| after(&home.to_string_lossy())).filter(|r| r.is_empty() || r.starts_with('\\')) else {
+        return bad("не в профиле");
     };
-    if data.to_string_lossy().contains('%') || (!data.starts_with(home) && !data.is_dir()) {
-        return Err(format!("папка AppData недоступна: {raw}"));
-    }
-    Ok(data.join(r"Microsoft\SystemCertificates\My"))
+    if rest.contains('%') || rest.contains("..") { return bad("не в профиле"); }
+    let data = PathBuf::from(format!("{}{rest}", home.display()));
+    let my = data.join(r"Microsoft\SystemCertificates\My");
+    if my.ancestors().take_while(|p| *p != home).any(crate::winsys::is_reparse) { return bad("лежит по ссылке"); }
+    if !data.is_dir() { return bad("недоступна"); }
+    Ok(my)
 }
 
 fn enable_privileges() {
