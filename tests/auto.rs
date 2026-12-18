@@ -292,3 +292,21 @@ fn daily_rereads_world_after_revocation_check_before_delete() {
     assert!(r.join("exp.000").is_dir(), "{log:#?}");
     assert!(log.iter().any(|l| l.contains("exp.000") && l.contains("действующий сертификат")), "{log:#?}");
 }
+
+#[test]
+fn daily_copied_folder_is_settled_in_one_night() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "abc.000", "oldname", VALID);
+    fs::create_dir(r.join("abc-copy")).unwrap();
+    for f in FILES { fs::copy(r.join("abc.000").join(f), r.join("abc-copy").join(f)).unwrap(); }
+    let mut f = fake(r);
+    let (rc, log) = daily(r, &settings(true), Some(VOL), &mut f, false);
+    assert_eq!(rc, 0, "{log:#?}");
+    assert_eq!(f.calls.len(), 1, "{:?}", f.calls);
+    assert!(f.calls[0].starts_with("add LocalMachine"), "{:?}", f.calls);
+    let (names, n) = (scan(r).unwrap().iter().map(|c| (c.folder.clone(), c.name.clone())).collect::<HashSet<_>>(), zips(r).len());
+    daily(r, &settings(true), Some(VOL), &mut fake(r), false);
+    assert_eq!(scan(r).unwrap().iter().map(|c| (c.folder.clone(), c.name.clone())).collect::<HashSet<_>>(), names);
+    assert_eq!(zips(r).iter().filter(|z| z.contains("rename")).count(), 1, "{n}: {:?}", zips(r));
+}

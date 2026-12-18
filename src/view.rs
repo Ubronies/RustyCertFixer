@@ -274,7 +274,7 @@ pub fn for_scope(w: &World, plan: Vec<Action>, s: &Scope) -> Vec<Action> {
     let thumbs: HashSet<[u8; 20]> = sel.iter().filter_map(|&i| w.containers[i].cert.as_ref()).map(|c| c.thumbprint).collect();
     plan.into_iter().filter(|a| match a {
         Action::Rename { dir, .. } | Action::DeleteDir { dir } => dirs.contains(dir),
-        Action::Install { thumb, .. } | Action::Relink { thumb, .. } | Action::DeleteStoreCert { thumb, .. } => thumbs.contains(thumb),
+        Action::Install { thumb, .. } | Action::DeleteStoreCert { thumb, .. } => thumbs.contains(thumb),
         Action::DeleteRegContainer { key_path } => w.reg.iter()
             .any(|r| &r.key_path == key_path && r.cert.as_ref().is_some_and(|c| thumbs.contains(&c.thumbprint))),
     }).collect()
@@ -301,25 +301,15 @@ pub fn tidy(w: &World, s: &Scope, log: &mut dyn FnMut(&str)) -> Tidy {
 }
 
 /// Снимок, каким его увидит шаг имён после удаления: без удаляемых папок, сертификатов в хранилищах и
-/// контейнеров в реестре, с переведёнными (Relink) ссылками.
+/// контейнеров в реестре.
 pub fn after_delete(w: &World, delete: &[Action]) -> World {
     let dirs: HashSet<&PathBuf> = delete.iter().filter_map(|a| match a { Action::DeleteDir { dir } => Some(dir), _ => None }).collect();
     let certs: HashSet<(&str, [u8; 20])> = delete.iter()
         .filter_map(|a| match a { Action::DeleteStoreCert { loc, thumb } => Some((loc.as_str(), *thumb)), _ => None }).collect();
     let keys: HashSet<&str> = delete.iter().filter_map(|a| match a { Action::DeleteRegContainer { key_path } => Some(key_path.as_str()), _ => None }).collect();
-    // Relink переводит ссылки на копию: в снимке они уже ведут на новый контейнер
-    let relink = |s: &crate::store::StoredCert| {
-        let mut s = s.clone();
-        for a in delete {
-            if let Action::Relink { thumb, old_fqcn, new_fqcn } = a && w.relinked(&s, thumb, old_fqcn) && let Some(p) = &mut s.prov {
-                p.container = new_fqcn.clone();
-            }
-        }
-        s
-    };
     World {
         containers: w.containers.iter().filter(|c| !dirs.contains(&c.dir)).cloned().collect(),
-        stores: w.stores.iter().map(|(l, cs)| (l.clone(), cs.iter().filter(|s| !certs.contains(&(l.as_str(), s.cert.thumbprint))).map(relink).collect())).collect(),
+        stores: w.stores.iter().map(|(l, cs)| (l.clone(), cs.iter().filter(|s| !certs.contains(&(l.as_str(), s.cert.thumbprint))).cloned().collect())).collect(),
         reg: w.reg.iter().filter(|r| !keys.contains(r.key_path.as_str())).cloned().collect(),
         ..w.clone()
     }
@@ -478,8 +468,7 @@ pub fn no_k(w: &World) -> Vec<NoK> {
                 Some(i) => i,
                 None => { out.push(NoK { cert: ci.clone(), on_pc: false, profiles: vec![] }); out.len() - 1 }
             };
-            let user = w.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).and_then(|p| p.path.file_name())
-                .map_or_else(|| loc.clone(), |n| n.to_string_lossy().into_owned());
+            let user = crate::ops::user_name(w, loc);
             let n = &mut out[i];
             if loc == LOCAL_MACHINE { n.on_pc = true; } else if !n.profiles.contains(&user) { n.profiles.push(user); }
         }

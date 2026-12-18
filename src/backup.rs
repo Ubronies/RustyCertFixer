@@ -51,6 +51,23 @@ fn norm(name: &str) -> io::Result<String> {
     if n.is_empty() { Err(invalid("пустое имя записи")) } else { Ok(n.to_string()) }
 }
 
+/// Всё содержимое папки для копии: (имя в zip, путь, папка ли). Ссылка (junction, symlink) или файл, который не
+/// открыть, — Err: можно проверить папку до `add_dir`, чья ошибка губит всю копию.
+pub fn tree(dir: &Path, as_name: &str) -> io::Result<Vec<(String, PathBuf, bool)>> {
+    let at = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
+    if crate::winsys::is_reparse(dir) { return Err(invalid(&format!("{} — ссылка, в копию не беру", dir.display()))); }
+    if !fs::metadata(dir).map_err(at)?.is_dir() {
+        File::open(dir).map_err(at)?;
+        return Ok(vec![(as_name.to_string(), dir.to_path_buf(), false)]);
+    }
+    let mut out = vec![(format!("{as_name}/"), dir.to_path_buf(), true)];
+    for e in fs::read_dir(dir).map_err(at)? {
+        let e = e?;
+        out.extend(tree(&e.path(), &format!("{as_name}/{}", e.file_name().to_string_lossy()))?);
+    }
+    Ok(out)
+}
+
 impl Backup {
     /// Создаёт `root/_RCF/backup/ГГГГ-ММ-ДД_ЧЧММСС_action.zip`; при совпадении имени — `_2`, `_3`…
     /// `action` — только [A-Za-z0-9-].
@@ -88,19 +105,8 @@ impl Backup {
     }
 
     fn add_dir_inner(&mut self, dir: &Path, as_name: &str) -> io::Result<()> {
-        let as_name = norm(as_name)?;
-        if crate::winsys::is_reparse(dir) { return Err(invalid(&format!("{} — ссылка, в копию не беру", dir.display()))); }
-        self.zip.as_mut().unwrap().add_directory(format!("{as_name}/"), opts())?;
-        for e in fs::read_dir(dir)? {
-            let e = e?;
-            let name = format!("{as_name}/{}", e.file_name().to_string_lossy());
-            if e.file_type()?.is_symlink() || crate::winsys::is_reparse(&e.path()) {
-                return Err(invalid(&format!("{} — ссылка, в копию не беру", e.path().display())));
-            } else if e.file_type()?.is_dir() {
-                self.add_dir_inner(&e.path(), &name)?;
-            } else {
-                self.add_bytes_inner(&name, &fs::read(e.path())?)?;
-            }
+        for (name, path, is_dir) in tree(dir, &norm(as_name)?)? {
+            if is_dir { self.zip.as_mut().unwrap().add_directory(name, opts())?; } else { self.add_bytes_inner(&name, &fs::read(path)?)?; }
         }
         Ok(())
     }

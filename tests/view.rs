@@ -231,7 +231,6 @@ fn orphans_relink_duplicates_and_registry_only_where_they_belong() {
         ], vec![])
     };
     let plan = vec![
-        Action::Relink { thumb: [1; 20], old_fqcn: "x".into(), new_fqcn: "y".into() },
         Action::DeleteStoreCert { loc: "S-1".into(), thumb: [7; 20] }, // сертификат без папки на K
         Action::DeleteDir { dir: r.join("a1") },
         Action::DeleteDir { dir: r.join("a2") },
@@ -239,13 +238,13 @@ fn orphans_relink_duplicates_and_registry_only_where_they_belong() {
         Action::DeleteRegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\a".into() },
         Action::DeleteRegContainer { key_path: r"HKLM\SOFTWARE\x\Keys\orphan".into() },
     ];
-    // отмечен один из дублей: его папка, перепривязка и контейнер в реестре по отпечатку; папка дубля — нет
-    assert_eq!(for_scope(&w, plan.clone(), &Scope::Checked(vec![0])), vec![plan[0].clone(), plan[2].clone(), plan[5].clone()]);
+    // отмечен один из дублей: его папка и контейнер в реестре по отпечатку; папка дубля — нет
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::Checked(vec![0])), vec![plan[1].clone(), plan[4].clone()]);
     // показаны все строки, но фильтр включён: сироты (сертификат без папки, чужой контейнер в реестре) не входят
     let shown = for_scope(&w, plan.clone(), &Scope::Shown(vec![0, 1, 2]));
-    assert!(!shown.contains(&plan[1]) && !shown.contains(&plan[6]), "{shown:?}");
-    assert_eq!(shown.len(), 5);
-    assert_eq!(for_scope(&w, plan.clone(), &Scope::All).len(), 7);
+    assert!(!shown.contains(&plan[0]) && !shown.contains(&plan[5]), "{shown:?}");
+    assert_eq!(shown.len(), 4);
+    assert_eq!(for_scope(&w, plan.clone(), &Scope::All).len(), 6);
 }
 
 #[test]
@@ -534,7 +533,6 @@ fn after_delete_drops_folders_store_certs_and_registry() {
             vec![("S-1", vec![stored(&e), stored(&ok)]), (LOCAL_MACHINE, vec![stored(&e)])])
     };
     let a = after_delete(&w, &[
-        Action::Relink { thumb: [2; 20], old_fqcn: "x".into(), new_fqcn: r"\\.\FAT12_K\ok-name".into() },
         Action::DeleteDir { dir: r.join("e1") },
         Action::DeleteStoreCert { loc: "S-1".into(), thumb: [1; 20] },
         Action::DeleteStoreCert { loc: LOCAL_MACHINE.into(), thumb: [1; 20] },
@@ -543,6 +541,4 @@ fn after_delete_drops_folders_store_certs_and_registry() {
     assert_eq!(a.containers.iter().map(|c| c.folder.as_str()).collect::<Vec<_>>(), ["ok"]);
     assert_eq!(a.stores.iter().map(|(l, v)| (l.as_str(), v.len())).collect::<Vec<_>>(), [("S-1", 1), (LOCAL_MACHINE, 0)]);
     assert!(a.reg.is_empty());
-    // ссылка `x` сертификата 2 переведена, как сделает шаг удаления
-    assert_eq!(a.stores[0].1[0].prov.as_ref().unwrap().container, r"\\.\FAT12_K\ok-name");
 }

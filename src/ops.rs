@@ -1,13 +1,14 @@
 //! Операции над ключами: план → zip-копия → выполнение.
 //! План строится по снимку `World`; `execute` сначала кладёт всё затрагиваемое в zip и
 //! перед каждым разрушающим шагом ещё раз сверяет его с правилами (не доверяет плану вслепую).
-use crate::backup::Backup;
+use crate::backup::{Backup, tree};
 use crate::cert::{CertInfo, find_in_header};
 use crate::container::{Container, duplicates, encode_name_key, primary_of, reader_fqcn};
 use crate::cpreg::{RegContainer, container_path_ok};
 use crate::naming::{NAME_MAX, container_name, folder_name};
 use crate::status::{Status, status};
 use crate::store::{ProvInfo, StoredCert, prov_for, same_container};
+use crate::view::thumb_hex as hex;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,6 @@ pub enum Action {
     Rename { dir: PathBuf, new_folder: String, new_name: String, old_name: String },
     /// В «Личное» локального компьютера: один раз для всех пользователей (решение владельца 17.12.2026).
     Install { thumb: [u8; 20], fqcn: String },
-    Relink { thumb: [u8; 20], old_fqcn: String, new_fqcn: String },
     DeleteDir { dir: PathBuf },
     /// `loc` — SID или `"LocalMachine"`.
     DeleteStoreCert { loc: String, thumb: [u8; 20] },
@@ -39,7 +39,8 @@ pub struct World {
     pub k_volume: Option<String>,
     /// Профили из `profiles::list()`: для подписей в `describe` (папка профиля вместо SID).
     pub profiles: Vec<crate::profiles::Profile>,
-    /// Что при чтении пропущено (занятый куст профиля, хранилище компьютера). Непусто — удаление не делается.
+    /// Что при чтении пропущено (занятый куст профиля, хранилище компьютера). Непусто — ключи (папки, контейнеры
+    /// в реестре) не удаляются и имена не приводятся: там может быть действующая ссылка на них.
     pub incomplete: Vec<String>,
     /// Отпечатки с подтверждённым отзывом (`Revocation::Revoked`): удаляются как истёкшие. Не проверено — не здесь.
     pub revoked: HashSet<[u8; 20]>,
@@ -63,20 +64,12 @@ pub fn volume_of(unique: &str) -> Option<String> {
     (p.len() == 4 && p[0].eq_ignore_ascii_case("FAT12")).then(|| format!(r"{}\{}", p[0], p[1]))
 }
 
-fn hex(t: &[u8; 20]) -> String { t.iter().map(|b| format!("{b:02X}")).collect() }
-
 /// Куда ведёт привязка ключа (всё в нижнем регистре).
 enum Target { KName(String), KFolder(String), Reg(String), Foreign }
 
 impl World {
     /// Удаляется: истёк или отзыв подтверждён (`revoked`).
     fn dead(&self, c: &CertInfo) -> bool { c.expires() < self.now || self.revoked.contains(&c.thumbprint) }
-
-    /// Ссылку этого сертификата Relink переведёт: тот же отпечаток и привязка к старому контейнеру.
-    pub fn relinked(&self, s: &StoredCert, thumb: &[u8; 20], old_fqcn: &str) -> bool {
-        s.cert.thumbprint == *thumb && s.prov.as_ref().is_some_and(|p| p.container.eq_ignore_ascii_case(old_fqcn)
-            || self.by_name(old_fqcn).is_ok_and(|c| self.links_to(&p.container, c)))
-    }
 
     /// Привязка ведёт на токен, флешку, HDIMAGE или ещё куда-то не на K и не в реестр.
     pub fn foreign(&self, container: &str) -> bool { matches!(self.target(container), Target::Foreign) }
@@ -125,8 +118,38 @@ impl World {
         match (it.next(), it.next()) {
             (Some(c), None) => Ok(c),
             (None, _) => Err(format!("контейнера {fqcn} нет в списке")),
-            _ => Err(format!("имя {fqcn} носят несколько папок — не трогаю")),
+            _ => Err(format!("имя {fqcn} носят несколько папок — сначала приведите имена")),
         }
+    }
+
+    /// Сертификаты всех хранилищ, чья привязка подходит под `links`.
+    fn linked<'a>(&'a self, links: impl Fn(&str) -> bool + 'a) -> impl Iterator<Item = &'a StoredCert> {
+        self.stores.iter().flat_map(|(_, cs)| cs).filter(move |s| s.prov.as_ref().is_some_and(|p| links(&p.container)))
+    }
+
+    /// Остальные папки с тем же именем в name.key (папку скопировали в Проводнике): по имени их не различить.
+    fn namesakes<'a>(&'a self, c: &'a Container) -> impl Iterator<Item = &'a Container> {
+        self.containers.iter().filter(move |o| !c.name.is_empty() && o.dir != c.dir && o.name.to_lowercase() == c.name.to_lowercase())
+    }
+
+    /// Почему папку не переименовать, не порвав ссылок из хранилищ; None — можно.
+    fn rename_block(&self, c: &Container) -> Option<String> {
+        let mut links = self.linked(|p| self.links_to(p, c)).peekable();
+        links.peek()?;
+        if self.namesakes(c).next().is_some() {
+            return Some(format!("имя «{}» носят несколько папок, и на него есть ссылка — не переименовываю", c.name));
+        }
+        links.any(|s| c.cert.as_ref().is_none_or(|ci| ci.thumbprint != s.cert.thumbprint))
+            .then(|| "к контейнеру привязан другой сертификат — не переименовываю".into())
+    }
+
+    /// «Привести имена» займётся этой папкой: полная, с неистёкшим сертификатом, ссылки не мешают.
+    fn movable(&self, c: &Container) -> bool { renamable(self, c).is_some() && self.rename_block(c).is_none() }
+
+    /// Имя общее с другой папкой, и «Привести имена» их не разведёт.
+    fn name_stuck(&self, c: &Container) -> bool {
+        self.namesakes(c).next().is_some()
+            && !(self.incomplete.is_empty() && (self.movable(c) || self.namesakes(c).all(|o| self.movable(o))))
     }
 
     /// Подпись хранилища: папка профиля (SID) или «Локальный компьютер».
@@ -136,13 +159,6 @@ impl World {
             Some(n) => format!("{} ({loc})", n.to_string_lossy()),
             None => loc.to_string(),
         }
-    }
-
-    /// Хранилища, где сертификат (любой или с этим отпечатком) привязан к контейнеру.
-    fn locs_linked(&self, c: &Container, thumb: Option<&[u8; 20]>) -> Vec<String> {
-        self.stores.iter().filter(|(_, cs)| cs.iter().any(|s| {
-            thumb.is_none_or(|t| *t == s.cert.thumbprint) && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c))
-        })).map(|(l, _)| l.clone()).collect()
     }
 
     /// В хранилище уже есть этот отпечаток с привязкой к другому считывателю (токен, флешка) или к
@@ -163,16 +179,34 @@ impl World {
         !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| ci.gost && self.dead(ci))
     }
 
-    /// Действующий неотозванный сертификат из хранилищ, привязанный к папке (продлённый на тот же ключ): папку не удаляем.
-    fn valid_link(&self, c: &Container) -> Option<&CertInfo> {
-        self.stores.iter().flat_map(|(_, cs)| cs)
-            .find(|s| !self.dead(&s.cert) && s.prov.as_ref().is_some_and(|p| self.links_to(&p.container, c)))
-            .map(|s| &s.cert)
+    /// Почему ключ `what` не удаляем, хотя его сертификат истёк или отозван; `links` — ведёт ли на него привязка.
+    /// К нему может быть привязан действующий сертификат (продлённый на тот же ключ), в том числе в непрочитанном хранилище.
+    fn keep(&self, what: &str, links: impl Fn(&str) -> bool) -> Option<String> {
+        if !self.incomplete.is_empty() { return Some(format!("{what} не удаляю: не прочитано — {}", self.incomplete.join(", "))); }
+        self.linked(links).find(|s| !self.dead(&s.cert))
+            .map(|s| format!("{what} не удаляю: к ключу привязан действующий сертификат {}", hex(&s.cert.thumbprint)))
+    }
+
+    fn keep_dir(&self, c: &Container) -> Option<String> { self.keep(&format!("папку {}", c.dir.display()), |p| self.links_to(p, c)) }
+
+    fn keep_reg(&self, r: &RegContainer) -> Option<String> {
+        self.keep(&format!("контейнер в реестре {}", r.key_path), |p| links_to_reg(p, &r.name))
     }
 
     fn reg_deletable(&self, r: &RegContainer) -> bool {
         container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| ci.gost && self.dead(ci))
     }
+}
+
+/// Привязка ведёт на контейнер в реестре: `\\.\REGISTRY\имя` или уникальное `REGISTRY\\имя`.
+fn links_to_reg(prov: &str, name: &str) -> bool {
+    let p = prov.to_lowercase();
+    p.trim_start_matches(r"\\.\").starts_with(r"registry\") && p.rsplit('\\').next() == Some(name.to_lowercase().as_str())
+}
+
+/// Сертификат папки, которой положено имя по правилам: ГОСТ, контейнер полный, ключ не истёк.
+fn renamable<'a>(w: &World, c: &'a Container) -> Option<&'a CertInfo> {
+    c.cert.as_ref().filter(|ci| c.complete && ci.gost && status(c, w.now, 0, false) != Status::Expired)
 }
 
 fn valid_folder(f: &str) -> bool { (1..=12).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') }
@@ -188,9 +222,10 @@ pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let (mut new_names, mut new_folders): (Vec<String>, Vec<String>) = (vec![], vec![]);
     let mut out = vec![];
     for (i, c) in w.containers.iter().enumerate() {
-        let Some(ci) = &c.cert else { continue };
-        if !c.complete || !ci.gost || status(c, w.now, 0, false) == Status::Expired { continue; }
-        let names: HashSet<String> = w.containers.iter().enumerate().filter(|(j, _)| *j != i)
+        let Some(ci) = renamable(w, c) else { continue };
+        // из папок с общим именем оно остаётся первой, следующие получат свои
+        let moves_later = |j: usize, o: &Container| j > i && o.name.eq_ignore_ascii_case(&c.name) && w.movable(o);
+        let names: HashSet<String> = w.containers.iter().enumerate().filter(|(j, o)| *j != i && !moves_later(*j, o))
             .map(|(_, o)| o.name.clone()).chain(new_names.iter().cloned()).collect();
         let folders: HashSet<String> = disk.iter().chain(w.containers.iter().map(|o| &o.folder))
             .filter(|f| **f != c.folder).chain(new_folders.iter()).cloned().collect();
@@ -200,6 +235,10 @@ pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
             continue;
         };
         if name == c.name && folder == c.folder { continue; }
+        if let Some(why) = w.rename_block(c) {
+            log(&format!("{}: {why}", c.folder));
+            continue;
+        }
         if !valid_folder(&folder) || !valid_name(&name) {
             log(&format!("{}: правила дали недопустимое имя ({folder} / {name}), не переименовываю", c.folder));
             continue;
@@ -212,7 +251,7 @@ pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
 }
 
 /// Действующие и полные (сертификат из header.key); из дублей — основной. Ставятся только в «Локальный компьютер»;
-/// уже стоящие там со ссылкой на эту папку пропускаются. Хранилище компьютера не прочитано — ничего не ставим.
+/// уже стоящие там со ссылкой на эту папку и папки с неразводимым общим именем (см. журнал имён) пропускаются. Хранилище компьютера не прочитано — ничего не ставим.
 pub fn plan_install(w: &World) -> Vec<Action> {
     let Some((_, lm)) = w.stores.iter().find(|(l, _)| l == LOCAL_MACHINE) else { return vec![] };
     let dups = duplicates(&w.containers);
@@ -224,7 +263,7 @@ pub fn plan_install(w: &World) -> Vec<Action> {
         }
         if dups.get(&ci.thumbprint).is_some_and(|g| primary_of(&w.containers, g) != i) { continue; }
         let installed = lm.iter().any(|s| s.cert.thumbprint == ci.thumbprint && s.prov.as_ref().is_some_and(|p| w.points_to(&w.target(&p.container), c)));
-        if installed || w.foreign_copy(LOCAL_MACHINE, &ci.thumbprint) { continue; }
+        if installed || w.foreign_copy(LOCAL_MACHINE, &ci.thumbprint) || w.name_stuck(c) { continue; }
         out.push(Action::Install { thumb: ci.thumbprint, fqcn: reader_fqcn(&w.root, &c.name) });
     }
     out
@@ -259,8 +298,7 @@ pub fn mark_revoked(w: &mut World, check: &mut dyn FnMut(&[u8]) -> bool, out_of_
     (done, total)
 }
 
-/// Правила «Откуда удаляем истёкший или отозванный ключ». Порядок: Relink (пока старый контейнер цел),
-/// DeleteStoreCert, DeleteDir, DeleteRegContainer.
+/// Правила «Откуда удаляем истёкший или отозванный ключ». Порядок: DeleteStoreCert, DeleteDir, DeleteRegContainer.
 pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let doomed: Vec<bool> = w.containers.iter().map(|c| w.deletable(c)).collect();
     let reg_doomed: Vec<bool> = w.reg.iter().map(|r| w.reg_deletable(r)).collect();
@@ -269,46 +307,24 @@ pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> 
         Target::Reg(n) => w.reg.iter().zip(&reg_doomed).any(|(r, d)| !d && r.name.to_lowercase() == *n),
         Target::Foreign => true,
     };
-    let (mut relinks, mut removes) = (vec![], vec![]);
+    let mut out = vec![];
     for (loc, certs) in &w.stores {
         for s in certs {
             let ci = &s.cert;
             if !ci.gost || !w.dead(ci) { continue; }
             let Some(p) = &s.prov else { continue }; // без привязки — не наш
-            let t = w.target(&p.container);
-            if survives(&t) { continue; }
-            // остаётся копия с тем же отпечатком (её не удаляем) — ссылку переводим на неё, сертификат не трогаем
-            let copies: Vec<usize> = (0..w.containers.len()).filter(|&j| {
-                let c = &w.containers[j];
-                !doomed[j] && !c.cert_from_cer && !c.name.is_empty() && c.cert.as_ref().is_some_and(|x| x.thumbprint == ci.thumbprint)
-            }).collect();
-            if !copies.is_empty() {
-                if let Some(old) = w.containers.iter().find(|c| w.points_to(&t, c)) {
-                    let a = Action::Relink {
-                        thumb: ci.thumbprint,
-                        old_fqcn: reader_fqcn(&w.root, &old.name),
-                        new_fqcn: reader_fqcn(&w.root, &w.containers[primary_of(&w.containers, &copies)].name),
-                    };
-                    if !relinks.contains(&a) { relinks.push(a); }
-                }
-                continue;
-            }
+            if survives(&w.target(&p.container)) { continue; }
             let a = Action::DeleteStoreCert { loc: loc.clone(), thumb: ci.thumbprint };
-            if !removes.contains(&a) { removes.push(a); }
+            if !out.contains(&a) { out.push(a); }
         }
     }
-    // истёкший сертификат из хранилищ убираем, а папку с действующей привязкой — нет
-    let dirs: Vec<Action> = w.containers.iter().zip(&doomed).filter(|(_, d)| **d).filter_map(|(c, _)| match w.valid_link(c) {
-        Some(v) => { log(&valid_link_text(&c.dir, v)); None }
-        None => Some(Action::DeleteDir { dir: c.dir.clone() }),
-    }).collect();
-    relinks.into_iter().chain(removes).chain(dirs)
-        .chain(w.reg.iter().zip(&reg_doomed).filter(|(_, d)| **d).map(|r| Action::DeleteRegContainer { key_path: r.0.key_path.clone() }))
-        .collect()
-}
-
-fn valid_link_text(dir: &Path, v: &CertInfo) -> String {
-    format!("папку {} не удаляю: к ней привязан действующий сертификат {}", dir.display(), hex(&v.thumbprint))
+    // истёкший сертификат из хранилищ убираем, а сам ключ с действующей привязкой — нет
+    let mut key = |keep: Option<String>, a: Action| match keep { Some(why) => log(&why), None => out.push(a) };
+    for (c, _) in w.containers.iter().zip(&doomed).filter(|(_, d)| **d) { key(w.keep_dir(c), Action::DeleteDir { dir: c.dir.clone() }); }
+    for (r, _) in w.reg.iter().zip(&reg_doomed).filter(|(_, d)| **d) {
+        key(w.keep_reg(r), Action::DeleteRegContainer { key_path: r.key_path.clone() });
+    }
+    out
 }
 
 fn line(w: &World, a: &Action) -> String {
@@ -316,11 +332,6 @@ fn line(w: &World, a: &Action) -> String {
         Action::Rename { dir, new_folder, new_name, old_name } =>
             format!("Переименовать {} → {new_folder}, имя «{old_name}» → «{new_name}», ссылки в хранилищах перевести", dir.display()),
         Action::Install { thumb, fqcn } => format!("Установить {} ({fqcn}) в «Личное»: {}", hex(thumb), w.loc_name(LOCAL_MACHINE)),
-        Action::Relink { thumb, old_fqcn, new_fqcn } => {
-            let locs = w.by_name(old_fqcn).map(|c| w.locs_linked(c, Some(thumb))).unwrap_or_default();
-            let names: Vec<String> = locs.iter().map(|l| w.loc_name(l)).collect();
-            format!("Перепривязать {}: {old_fqcn} → {new_fqcn}; хранилища: {}", hex(thumb), names.join(", "))
-        }
         Action::DeleteDir { dir } => format!("Удалить папку {}", dir.display()),
         Action::DeleteStoreCert { loc, thumb } => format!("Удалить сертификат {} из «Личное»: {}", hex(thumb), w.loc_name(loc)),
         Action::DeleteRegContainer { key_path } => format!("Удалить контейнер в реестре {key_path}"),
@@ -328,7 +339,7 @@ fn line(w: &World, a: &Action) -> String {
 }
 
 /// Имя пользователя для людей: папка профиля, SID — только если профиль неизвестен.
-fn user_name(w: &World, loc: &str) -> String {
+pub fn user_name(w: &World, loc: &str) -> String {
     w.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).and_then(|p| p.path.file_name())
         .map_or_else(|| loc.to_string(), |n| n.to_string_lossy().into_owned())
 }
@@ -354,7 +365,7 @@ fn group_key(w: &World, a: &Action) -> ([u8; 20], Option<PathBuf>) {
     };
     match a {
         Action::Rename { dir, .. } | Action::DeleteDir { dir } => by_dir(dir),
-        Action::Install { thumb, .. } | Action::Relink { thumb, .. } | Action::DeleteStoreCert { thumb, .. } => (*thumb, None),
+        Action::Install { thumb, .. } | Action::DeleteStoreCert { thumb, .. } => (*thumb, None),
         Action::DeleteRegContainer { key_path } => match w.reg.iter().find(|r| &r.key_path == key_path).and_then(|r| r.cert.as_ref()) {
             Some(ci) => (ci.thumbprint, None),
             None => ([0; 20], Some(PathBuf::from(key_path))),
@@ -410,11 +421,6 @@ pub fn describe(w: &World, a: &[Action]) -> String {
                 Action::Rename { dir, new_folder, new_name, .. } => format!("{} → {new_folder} (контейнер: {new_name})",
                     dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned())),
                 Action::Install { .. } => "установить на компьютер (для всех пользователей)".into(),
-                Action::Relink { thumb, old_fqcn, new_fqcn } => {
-                    let n = w.by_name(old_fqcn).map(|c| w.locs_linked(c, Some(thumb)).len()).unwrap_or(0);
-                    let to = w.by_name(new_fqcn).map_or_else(|_| new_fqcn.clone(), |c| c.folder.clone());
-                    format!("перепривязать к папке {to} ({})", crate::view::plural(n, "пользователь", "пользователя", "пользователей"))
-                }
                 Action::DeleteDir { dir } => format!("удалить папку {}", dir.display()),
                 Action::DeleteRegContainer { key_path } => format!("удалить контейнер в реестре {}", key_path.rsplit('\\').next().unwrap_or(key_path)),
                 Action::DeleteStoreCert { .. } => continue,
@@ -438,6 +444,21 @@ pub fn execute(w: &World, a: &[Action], action_name: &str, log: &mut dyn FnMut(&
 
 pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn FnMut(&str), eff: &mut dyn Effects) -> Result<PathBuf, String> {
     if a.is_empty() { return Err("нет действий".into()); }
+    // что заведомо не сделать, пропускаем: одна занятая папка не мешает остальным. Не осталось ничего — и zip не нужен
+    let mut blocked = vec![];
+    let todo: Vec<Action> = a.iter().filter(|act| {
+        let e = match act {
+            Action::Rename { dir, .. } | Action::DeleteDir { dir } => tree(dir, "").err().map(|e| format!("папка не читается: {e}")),
+            Action::Install { fqcn, .. } => w.by_name(fqcn).err(),
+            _ => None,
+        };
+        let Some(e) = e else { return true };
+        log(&format!("Ошибка: {}: {e}", line(w, act)));
+        blocked.push(e);
+        false
+    }).cloned().collect();
+    if todo.is_empty() { return Err(format!("{} ошибок, ничего не менялось: {}", blocked.len(), blocked[0])); }
+    let a = &todo[..];
     // что изменится
     let mut dirs: Vec<&PathBuf> = vec![];
     let mut locs: BTreeSet<String> = BTreeSet::new();
@@ -453,7 +474,6 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
                 if !dirs.contains(&dir) { dirs.push(dir); }
                 if let (Action::Rename { .. }, Some(c)) = (act, w.containers.iter().find(|c| &c.dir == dir)) { locs.extend(linked_locs(c)); }
             }
-            Action::Relink { old_fqcn, .. } => if let Ok(c) = w.by_name(old_fqcn) { locs.extend(linked_locs(c)) },
             Action::Install { .. } => { locs.insert(LOCAL_MACHINE.into()); }
             Action::DeleteStoreCert { loc, thumb } => {
                 locs.insert(loc.clone());
@@ -482,8 +502,8 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
                 map.push(format!("reg/{n}.reg = {what}"));
                 backed.insert(what.to_string());
             }
-            // занятый куст другого пользователя: этот профиль пропускаем, остальное делаем
-            Err(e) if what != LOCAL_MACHINE && !what.starts_with(r"HKLM\") => log(&format!("Профиль {what} пропущен: {e}")),
+            // занятый куст пользователя, контейнер в реестре: пропускаем (без копии их шаг не пройдёт), остальное делаем
+            Err(e) if what != LOCAL_MACHINE => log(&format!("{what} пропущен: {e}")),
             Err(e) => return Err(format!("выгрузка {what} не удалась, ничего не менялось: {e}")),
         }
     }
@@ -494,16 +514,12 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     let zip = b.finish(&manifest).map_err(fail)?;
     log(&format!("Копия: {}", zip.display()));
 
-    let mut errors = 0;
-    let mut failed: HashSet<String> = HashSet::new(); // fqcn контейнеров, чей шаг не удался
+    let mut errors = blocked.len();
     for act in a {
         let r = match act {
-            Action::Rename { dir, new_folder, new_name, old_name } => rename(w, eff, dir, new_folder, new_name, old_name, &backed, log)
-                .inspect_err(|_| { failed.insert(reader_fqcn(&w.root, old_name).to_lowercase()); }),
-            Action::Relink { thumb, old_fqcn, new_fqcn } => relink_action(w, eff, thumb, old_fqcn, new_fqcn, &backed, log)
-                .inspect_err(|_| { failed.insert(old_fqcn.to_lowercase()); }),
+            Action::Rename { dir, new_folder, new_name, old_name } => rename(w, eff, dir, new_folder, new_name, old_name, &backed, log),
             Action::Install { thumb, fqcn } => install(w, eff, thumb, fqcn, &backed, log),
-            Action::DeleteDir { dir } => delete_dir(w, dir, &failed),
+            Action::DeleteDir { dir } => delete_dir(w, dir),
             Action::DeleteStoreCert { loc, thumb } => {
                 let ok = w.stores.iter().filter(|(l, _)| l == loc).flat_map(|(_, cs)| cs)
                     .any(|s| s.cert.thumbprint == *thumb && w.dead(&s.cert));
@@ -512,7 +528,9 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
                 else { eff.store_remove(loc, thumb) }
             }
             Action::DeleteRegContainer { key_path } => {
-                if !w.reg.iter().any(|r| &r.key_path == key_path && w.reg_deletable(r)) { Err("контейнер не истёк и не отозван или чужой путь — не удаляю".into()) }
+                let r = w.reg.iter().find(|r| &r.key_path == key_path && w.reg_deletable(r));
+                if r.is_none() { Err("контейнер не истёк и не отозван или чужой путь — не удаляю".into()) }
+                else if let Some(why) = r.and_then(|r| w.keep_reg(r)) { Err(why) }
                 else if !backed.contains(key_path.as_str()) { Err("ветки нет в копии".into()) }
                 else { eff.reg_remove(key_path) }
             }
@@ -533,12 +551,11 @@ fn check_child(w: &World, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn delete_dir(w: &World, dir: &Path, failed: &HashSet<String>) -> Result<(), String> {
+fn delete_dir(w: &World, dir: &Path) -> Result<(), String> {
     check_child(w, dir)?;
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     if !w.deletable(c) { return Err("ключ не истёк и не отозван (или сертификат не из header.key) — не удаляю".into()); }
-    if let Some(v) = w.valid_link(c) { return Err(valid_link_text(dir, v)); }
-    if failed.contains(&reader_fqcn(&w.root, &c.name).to_lowercase()) { return Err("пропущено: прошлый шаг этого контейнера не удался".into()); }
+    if let Some(why) = w.keep_dir(c) { return Err(why); }
     // снимок мог устареть: перед удалением сверяем header.key на диске
     let thumb = c.cert.as_ref().map(|ci| ci.thumbprint);
     let fresh = fs::read(dir.join("header.key")).ok().and_then(|h| find_in_header(&h));
@@ -588,14 +605,8 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
     let c = w.containers.iter().find(|c| c.dir == dir).ok_or("контейнера нет в списке")?;
     let ci = c.cert.as_ref().ok_or("нет сертификата")?;
     let old_fqcn = reader_fqcn(&w.root, old_name);
-    // при общем имени ссылки вида \\.\FAT12_K\<имя> не отличить — такой контейнер не трогаем
-    if !old_name.is_empty() { w.by_name(&old_fqcn)?; }
-    let linked = |s: &StoredCert| s.prov.as_ref().is_some_and(|p| w.links_to(&p.container, c));
-    let all = w.stores.iter().flat_map(|(_, cs)| cs);
-    if all.clone().any(|s| linked(s) && s.cert.thumbprint != ci.thumbprint) {
-        return Err("к контейнеру привязан другой сертификат — не переименовываю".into());
-    }
-    let old_unique = if all.clone().any(linked) {
+    if let Some(why) = w.rename_block(c) { return Err(why); }
+    let old_unique = if w.linked(|p| w.links_to(p, c)).next().is_some() {
         let u = eff.unique_name(&old_fqcn, prov_type(ci))?;
         check_links(w, c, &ci.thumbprint, &old_fqcn, &u, backed).map_err(|e| format!("{e} — не переименовываю"))?;
         Some(u)
@@ -619,20 +630,6 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
     let new_unique = eff.unique_name(&reader_fqcn(&w.root, new_name), prov_type(ci))
         .map_err(|e| back(format!("новое имя КриптоПро не открыл ({e})")))?;
     relink(w, eff, &ci.thumbprint, &old_fqcn, &old_unique, &new_unique, backed, log).map_err(back)
-}
-
-fn relink_action(w: &World, eff: &mut dyn Effects, thumb: &[u8; 20], old_fqcn: &str, new_fqcn: &str,
-                 backed: &HashSet<String>, log: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let old = w.by_name(old_fqcn)?;
-    let new = w.by_name(new_fqcn)?;
-    if new.cert_from_cer { return Err("сертификат копии взят из .cer и не сверен с ключом".into()); }
-    let t = new.cert.as_ref().filter(|c| c.thumbprint == *thumb).map(prov_type).ok_or("у новой копии другой сертификат")?;
-    let old_unique = eff.unique_name(old_fqcn, t)?;
-    if check_links(w, old, thumb, old_fqcn, &old_unique, backed)? == 0 {
-        return Err("ни одной ссылки на старый контейнер не нашлось".into());
-    }
-    let new_unique = eff.unique_name(new_fqcn, t)?;
-    relink(w, eff, thumb, old_fqcn, &old_unique, &new_unique, backed, log)
 }
 
 /// Во всех известных хранилищах перевести ссылки сертификата `thumb` со старого контейнера на новый.
