@@ -115,9 +115,9 @@ fn zip_names(p: &Path) -> Vec<String> {
     z.file_names().map(|n| n.unwrap().to_string()).collect()
 }
 
-fn set_readonly(p: &Path, ro: bool) {
+fn set_readonly(p: &Path) {
     let mut perm = fs::metadata(p).unwrap().permissions();
-    perm.set_readonly(ro);
+    perm.set_readonly(true);
     fs::set_permissions(p, perm).unwrap();
 }
 
@@ -265,12 +265,12 @@ fn execute_rename_rolls_back_folder_on_name_key_error() {
     let a = plan_rename(&w, &mut |_| {});
     assert_eq!(a.len(), 1);
     let nk = r.join("abcd.000").join("name.key");
-    set_readonly(&nk, true);
+    // запись запрещена правами: сорвётся уже после переименования папки
+    let deny = std::process::Command::new(rcf::winsys::system_dir().join("icacls.exe")).arg(&nk).args(["/deny", "*S-1-1-0:(WD)"]).output().unwrap();
+    assert!(deny.status.success());
     let mut fake = Fake::new(r);
     let mut log = vec![];
-    let res = execute_with(&w, &a, "names", &mut |s| log.push(s.to_string()), &mut fake);
-    set_readonly(&nk, false);
-    let err = res.unwrap_err();
+    let err = execute_with(&w, &a, "names", &mut |s| log.push(s.to_string()), &mut fake).unwrap_err();
     assert!(err.contains("1 ошиб"), "{err}");
     assert_eq!(read_name_key(&fs::read(&nk).unwrap()).as_deref(), Some("oldname"));
     let dirs: Vec<String> = fs::read_dir(r).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -825,4 +825,91 @@ fn busy_folder_does_not_block_others() {
     assert!(execute_with(&w, &plan_delete_expired(&w, &mut |_| {}), "delete", &mut |_| {}, &mut Fake::new(r)).unwrap_err().contains("ничего не менялось"));
     assert_eq!(zips(), 1);
     drop(hold);
+}
+
+#[test]
+fn rename_leaves_correct_original_and_names_only_the_copy() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let c = cert(VALID, 1);
+    let (name, folder) = (container_name(&c, &HashSet::new()), folder_name(&c, &HashSet::new()).unwrap());
+    let w = world(r, vec![
+        cont(r, &folder, &name, Some(c.clone()), true, false),
+        cont(r, "z-copy", &name, Some(c), true, false),
+    ], vec![(LOCAL_MACHINE, vec![])]);
+    let a = plan_rename(&w, &mut |_| {});
+    assert!(matches!(&a[..], [Action::Rename { dir, .. }] if *dir == r.join("z-copy")), "{a:?}");
+}
+
+/// Чья ссылка, по непривычной записи не понять — но удалить ключ под действующим сертификатом нельзя.
+#[test]
+fn unusual_links_still_protect_the_key() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let dead = || cert(EXPIRED, 2);
+    for link in ["KeyName", r"\\.\FAT12_K\FAT12\1234_LABEL\k.000\0001", r"FAT12\1234_OLDLABEL\K.000\0001", r"HDIMAGE\\KeyName"] {
+        let w = world(r, vec![cont(r, "k.000", "keyname", Some(dead()), true, false)], vec![(S1, vec![stored(cert(VALID, 7), link)])]);
+        let mut log = vec![];
+        assert_eq!(plan_delete_expired(&w, &mut |s| log.push(s.to_string())), vec![], "{link}");
+        assert!(log.iter().any(|l| l.contains("действующий сертификат")), "{log:?}");
+    }
+    let mut w = world(r, vec![], vec![(S1, vec![stored(cert(VALID, 7), "RegKey")])]);
+    w.reg = vec![reg_container("regkey", dead())];
+    assert_eq!(plan_delete_expired(&w, &mut |_| {}), vec![]);
+    // имя без указания диска: перевести такую ссылку нечем — не переименовываем
+    let w = world(r, vec![cont(r, "k.000", "keyname", Some(cert(VALID, 1)), true, false)], vec![(S1, vec![stored(cert(VALID, 1), "KeyName")])]);
+    let mut log = vec![];
+    assert_eq!(plan_rename(&w, &mut |s| log.push(s.to_string())), vec![]);
+    assert!(log.iter().any(|l| l.contains("k.000") && l.contains("без указания диска")), "{log:?}");
+}
+
+#[test]
+fn expired_store_cert_goes_with_its_registry_container() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    let mut w = world(r, vec![], vec![(S1, vec![stored(cert(EXPIRED, 2), r"REGISTRY\\regkey")])]);
+    w.reg = vec![reg_container("regkey", cert(EXPIRED, 2))];
+    let a = plan_delete_expired(&w, &mut |_| {});
+    assert!(matches!(&a[..], [Action::DeleteStoreCert { .. }, Action::DeleteRegContainer { .. }]), "{a:?}");
+}
+
+#[test]
+fn busy_folder_is_not_deleted_in_part() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "a.000", "a", &make_cert(Spec { not_after: EXPIRED, ..Spec::default() }));
+    // открыт на чтение, как антивирусом: в копию попадёт, но удалить нельзя
+    let hold = fs::OpenOptions::new().read(true).share_mode(1).open(r.join("a.000").join("masks.key")).unwrap();
+    let w = world(r, scan(r).unwrap(), vec![]);
+    let a = plan_delete_expired(&w, &mut |_| {});
+    assert!(execute_with(&w, &a, "delete", &mut |_| {}, &mut Fake::new(r)).is_err());
+    for f in FILES { assert!(r.join("a.000").join(f).is_file(), "{f}"); }
+    drop(hold);
+    execute_with(&w, &a, "delete", &mut |_| {}, &mut Fake::new(r)).unwrap();
+    assert!(!r.join("a.000").exists());
+    assert_eq!(fs::read_dir(r.join("_RCF").join("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn rename_writes_readonly_name_key() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "a.000", "a", &make_cert(Spec::default()));
+    set_readonly(&r.join("a.000").join("name.key"));
+    let w = world(r, scan(r).unwrap(), vec![]);
+    execute_with(&w, &plan_rename(&w, &mut |_| {}), "names", &mut |_| {}, &mut Fake::new(r)).unwrap();
+    assert_eq!(plan_rename(&world(r, scan(r).unwrap(), vec![]), &mut |_| {}), vec![]);
+}
+
+#[test]
+fn install_of_key_cryptopro_cannot_open_makes_no_zip() {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    mk(r, "a.000", "a", &make_cert(Spec::default()));
+    let w = world(r, scan(r).unwrap(), vec![(LOCAL_MACHINE, vec![])]);
+    let mut fake = Fake::new(r);
+    fake.only_old_unique = true;
+    assert!(execute_with(&w, &plan_install(&w), "install", &mut |_| {}, &mut fake).unwrap_err().contains("ничего не менялось"));
+    assert!(!r.join("_RCF").exists());
 }

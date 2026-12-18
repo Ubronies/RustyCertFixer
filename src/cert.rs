@@ -142,7 +142,7 @@ pub fn parse_der(der: &[u8]) -> Result<CertInfo, String> {
 
 /// Перебор смещений `30 82 HH LL`; первый ГОСТ-сертификат, иначе первый разобравшийся.
 pub fn find_in_header(bytes: &[u8]) -> Option<CertInfo> {
-    let mut first = None;
+    let (mut gost, mut other): (Option<CertInfo>, _) = (None, None);
     for i in 0..bytes.len().saturating_sub(4) {
         if bytes[i] != 0x30 || bytes[i + 1] != 0x82 {
             continue;
@@ -150,11 +150,12 @@ pub fn find_in_header(bytes: &[u8]) -> Option<CertInfo> {
         let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize + 4;
         let Some(slice) = bytes.get(i..i + len) else { continue };
         if let Ok(c) = parse_der(slice) {
-            if c.gost {
-                return Some(c);
+            if !c.gost {
+                other.get_or_insert(c);
+            } else if gost.as_ref().is_none_or(|g| g.expires() < c.expires()) {
+                gost = Some(c);
             }
-            first.get_or_insert(c);
         }
     }
-    first
+    gost.or(other)
 }

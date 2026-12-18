@@ -268,14 +268,10 @@ pub fn swap_in(exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
 /// На старте: убрать `.old` от прошлого обновления (не вышло — не страшно).
 pub fn cleanup(exe: &Path) { let _ = std::fs::remove_file(old_path(exe)); }
 
-/// Идёт замена exe: окно в это время не закрывается.
-pub static SWAPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Ok(Some(версия)) — установлена новая версия, заработает со следующего запуска. Загрузка идёт без мьютекса
 /// авторежима (сеть может висеть минутами), он берётся только на замену exe; в ночном запуске он уже у этого
 /// потока, повторный захват Windows разрешает.
 pub fn check_and_apply() -> Result<Option<String>, String> {
-    use std::sync::atomic::Ordering::SeqCst;
     let exe = trusted_exe()?;
     let deadline = std::time::Instant::now() + TOTAL_BUDGET;
     let body = match https_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"), 1024 * 1024, deadline) {
@@ -293,11 +289,9 @@ pub fn check_and_apply() -> Result<Option<String>, String> {
     verify_sig(&bytes, &sig, &r.version)?;
     let _lock = crate::auto::auto_lock(30_000)
         .map_err(|_| format!("версия {} скачана, но RCF занят другой работой: поставится при следующем запуске", r.version))?;
-    SWAPPING.store(true, SeqCst);
-    let done = swap_in(&exe, &bytes);
-    if done.is_ok() { crate::install::set_registered_version(&exe, &r.version); }
-    SWAPPING.store(false, SeqCst);
-    done.map(|()| Some(r.version))
+    swap_in(&exe, &bytes)?;
+    crate::install::set_registered_version(&exe, &r.version);
+    Ok(Some(r.version))
 }
 
 #[cfg(test)]

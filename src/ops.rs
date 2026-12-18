@@ -80,7 +80,8 @@ impl World {
         if let Some(n) = c.strip_prefix(&reader_fqcn(&self.root, "").to_lowercase()) {
             return if single(n) { Target::KName(n.into()) } else { Target::Foreign };
         }
-        if let Some(n) = c.strip_prefix(r"\\.\registry\") {
+        // дружественное `\\.\REGISTRY\имя` и уникальное `REGISTRY\\имя`
+        if let Some(n) = c.strip_prefix(r"\\.\registry\").or_else(|| c.strip_prefix(r"registry\\")) {
             return if single(n) { Target::Reg(n.into()) } else { Target::Foreign };
         }
         let p: Vec<&str> = c.split('\\').collect();
@@ -118,7 +119,7 @@ impl World {
         match (it.next(), it.next()) {
             (Some(c), None) => Ok(c),
             (None, _) => Err(format!("контейнера {fqcn} нет в списке")),
-            _ => Err(format!("имя {fqcn} носят несколько папок — сначала приведите имена")),
+            _ => Err(format!("имя {fqcn} носят несколько папок — снимите отметки и приведите имена сразу для всех")),
         }
     }
 
@@ -134,6 +135,9 @@ impl World {
 
     /// Почему папку не переименовать, не порвав ссылок из хранилищ; None — можно.
     fn rename_block(&self, c: &Container) -> Option<String> {
+        if !c.name.is_empty() && self.linked(|p| p.to_lowercase() == c.name.to_lowercase()).next().is_some() {
+            return Some(format!("на имя «{}» ссылаются без указания диска — не переименовываю", c.name));
+        }
         let mut links = self.linked(|p| self.links_to(p, c)).peekable();
         links.peek()?;
         if self.namesakes(c).next().is_some() {
@@ -179,18 +183,18 @@ impl World {
         !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| ci.gost && self.dead(ci))
     }
 
-    /// Почему ключ `what` не удаляем, хотя его сертификат истёк или отозван; `links` — ведёт ли на него привязка.
+    /// Почему ключ `what` не удаляем, хотя его сертификат истёк или отозван; `name` и `folder` — имя и папка контейнера.
     /// К нему может быть привязан действующий сертификат (продлённый на тот же ключ), в том числе в непрочитанном хранилище.
-    fn keep(&self, what: &str, links: impl Fn(&str) -> bool) -> Option<String> {
+    fn keep(&self, what: &str, name: &str, folder: &str) -> Option<String> {
         if !self.incomplete.is_empty() { return Some(format!("{what} не удаляю: не прочитано — {}", self.incomplete.join(", "))); }
-        self.linked(links).find(|s| !self.dead(&s.cert))
+        self.linked(|p| maybe_links(p, name, folder)).find(|s| !self.dead(&s.cert))
             .map(|s| format!("{what} не удаляю: к ключу привязан действующий сертификат {}", hex(&s.cert.thumbprint)))
     }
 
-    fn keep_dir(&self, c: &Container) -> Option<String> { self.keep(&format!("папку {}", c.dir.display()), |p| self.links_to(p, c)) }
+    fn keep_dir(&self, c: &Container) -> Option<String> { self.keep(&format!("папку {}", c.dir.display()), &c.name, &c.folder) }
 
     fn keep_reg(&self, r: &RegContainer) -> Option<String> {
-        self.keep(&format!("контейнер в реестре {}", r.key_path), |p| links_to_reg(p, &r.name))
+        self.keep(&format!("контейнер в реестре {}", r.key_path), &r.name, "")
     }
 
     fn reg_deletable(&self, r: &RegContainer) -> bool {
@@ -198,10 +202,12 @@ impl World {
     }
 }
 
-/// Привязка ведёт на контейнер в реестре: `\\.\REGISTRY\имя` или уникальное `REGISTRY\\имя`.
-fn links_to_reg(prov: &str, name: &str) -> bool {
-    let p = prov.to_lowercase();
-    p.trim_start_matches(r"\\.\").starts_with(r"registry\") && p.rsplit('\\').next() == Some(name.to_lowercase().as_str())
+/// С запасом: привязка могла бы вести на этот контейнер (совпало имя или папка, хоть бы и на другом носителе).
+/// Только для «не удалять»: лишний оставленный ключ лучше потерянного.
+fn maybe_links(prov: &str, name: &str, folder: &str) -> bool {
+    let (p, name) = (prov.to_lowercase(), name.to_lowercase());
+    (!name.is_empty() && p.rsplit('\\').next() == Some(name.as_str()))
+        || (!folder.is_empty() && p.contains(&format!(r"\{}\", folder.to_lowercase())))
 }
 
 /// Сертификат папки, которой положено имя по правилам: ГОСТ, контейнер полный, ключ не истёк.
@@ -449,7 +455,10 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     let todo: Vec<Action> = a.iter().filter(|act| {
         let e = match act {
             Action::Rename { dir, .. } | Action::DeleteDir { dir } => tree(dir, "").err().map(|e| format!("папка не читается: {e}")),
-            Action::Install { fqcn, .. } => w.by_name(fqcn).err(),
+            Action::Install { fqcn, .. } => w.by_name(fqcn).and_then(|c| match &c.cert {
+                Some(ci) => eff.unique_name(fqcn, prov_type(ci)).map(|_| ()),
+                None => Err("нет сертификата".into()),
+            }).err(),
             _ => None,
         };
         let Some(e) = e else { return true };
@@ -562,7 +571,12 @@ fn delete_dir(w: &World, dir: &Path) -> Result<(), String> {
     if !fresh.is_some_and(|f| Some(f.thumbprint) == thumb && w.dead(&f)) {
         return Err("header.key на диске не тот или ключ не истёк и не отозван — не удаляю".into());
     }
-    fs::remove_dir_all(dir).map_err(|e| e.to_string())
+    // сначала убираем папку целиком: занятый файл не даст, и она останется нетронутой, а не удалённой наполовину
+    let tmp = w.root.join("_RCF").join("tmp");
+    let gone = tmp.join(format!("import-del-{}", c.folder));
+    let _ = fs::remove_dir_all(&gone); // остаток прошлого раза
+    fs::create_dir_all(&tmp).and_then(|()| fs::rename(dir, &gone)).map_err(|e| format!("папка занята: {e}"))?;
+    fs::remove_dir_all(&gone).map_err(|e| format!("папка убрана в {}, но удалена не до конца: {e}", gone.display()))
 }
 
 fn prov_type(ci: &CertInfo) -> u32 { prov_for(ci, "").prov_type }
@@ -623,6 +637,12 @@ fn rename(w: &World, eff: &mut dyn Effects, dir: &Path, new_folder: &str, new_na
         Ok(()) => format!("{why}, переименование отменено"),
         Err(e2) => format!("{why}; откат не удался: {e2}"),
     };
+    // «только чтение» остаётся на файлах, скопированных с диска или из архива
+    if let Ok(mut p) = fs::metadata(&nk).map(|m| m.permissions()) {
+        #[allow(clippy::permissions_set_readonly_false)] // это про Unix
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&nk, p);
+    }
     if let Err(e) = fs::write(&nk, &key) {
         return Err(back(format!("name.key не записан ({e})")));
     }

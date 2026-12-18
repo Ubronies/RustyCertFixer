@@ -72,3 +72,14 @@ fn find_survives_truncated_input() {
     assert!(find_in_header(&[0, 0, 0, 0x30, 0x82, 0x01]).is_none());
     assert!(find_in_header(&[0x30, 0x82, 0x01]).is_none());
 }
+
+/// В контейнере с ключами обмена и подписи сертификатов два: ключ жив, пока жив хоть один.
+#[test]
+fn header_with_two_certs_gives_the_longest_living() {
+    let long = make_cert(Spec::default());
+    let short = make_cert(Spec { not_after: time::macros::datetime!(2020-01-02 00:00 UTC), ..Spec::default() });
+    for (a, b) in [(&long, &short), (&short, &long)] {
+        let buf = [&[1u8; 7][..], a, &[0u8; 5], b, &[2u8; 9]].concat();
+        assert_eq!(find_in_header(&buf).unwrap().der, long);
+    }
+}

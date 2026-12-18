@@ -141,7 +141,10 @@ fn extract_rar(path: &Path, into: &Path) -> Result<(), String> {
 
 /// Контейнеры из архива (распаковывается в `tmp`) или прямо из папки: её не копируем — выбрать могут и сам диск K.
 pub fn find_source(path: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
-    if path.is_dir() { return Ok(find_containers(path)); }
+    if path.is_dir() {
+        fs::read_dir(path).map_err(|e| format!("папка не читается: {e}"))?;
+        return Ok(find_containers(path));
+    }
     extract(path, tmp)?;
     Ok(find_containers(tmp))
 }
@@ -161,7 +164,7 @@ impl Drop for TmpDir {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-/// Остатки прошлых импортов `<root>\_RCF\tmp\import-*` (процесс упал или его убили). Возвращает, сколько удалено.
+/// Остатки прошлых импортов и удалений `<root>\_RCF\tmp\import-*` (процесс упал или его убили). Возвращает, сколько удалено.
 pub fn sweep_import_tmp(root: &Path) -> usize {
     let Ok(rd) = fs::read_dir(root.join("_RCF").join("tmp")) else { return 0 };
     rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("import-") && e.path().is_dir())

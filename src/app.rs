@@ -555,10 +555,10 @@ fn wire_actions(ui: &MainWindow) {
     ui.on_act_rename(move || ask_exec(&weak.unwrap(), "rename", "Привести имена", |_, rp| rp.to_vec(), None, "Переименовывать нечего, пропущенное — в журнале"));
     let weak = ui.as_weak();
     ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить на ПК", |w, _| ops::plan_install(w), None,
-        "Устанавливать нечего, пропущенное — в журнале"));
+        "Устанавливать нечего"));
     let weak = ui.as_weak();
     ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие и отозванные",
-        |w, _| ops::plan_delete_expired(w, &mut log), None, "Истёкших и отозванных среди выбранных нет"));
+        |w, _| ops::plan_delete_expired(w, &mut log), None, "Удалять нечего: среди выбранных нет истёкших и отозванных или к ключу привязан действующий сертификат (тогда он назван в журнале)"));
     let weak = ui.as_weak();
     ui.on_act_tidy(move || ask_tidy(&weak.unwrap()));
     let weak = ui.as_weak();
@@ -567,7 +567,7 @@ fn wire_actions(ui: &MainWindow) {
             s.current_nok.map(|t| view::Scope::NoK { thumbs: vec![t], checked: true })
         } else { s.current.map(view::Scope::One) }) else { return };
         ask_exec(&weak.unwrap(), "delete", "Удалить отовсюду", |w, _| ops::plan_delete_expired(w, &mut log), Some(sc),
-            "Удалять нечего: удаляются только истёкшие и отозванные ключи с сертификатом в контейнере");
+            "Удалять нечего: удаляются только истёкшие и отозванные ключи с сертификатом в контейнере, к которым не привязан действующий (тогда он назван в журнале)");
     });
 
     let weak = ui.as_weak();
@@ -752,10 +752,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
     ui.window().on_close_requested(move || {
         let ui = weak.unwrap();
         // чтение и проверки можно бросить; меняющую работу — нет
-        if rcf::update::SWAPPING.load(std::sync::atomic::Ordering::SeqCst) {
-            show(&ui, "Идёт обновление RCF, подождите", true);
-            slint::CloseRequestResponse::KeepWindowShown
-        } else if with(|s| s.mutating) {
+        if with(|s| s.mutating) {
             show(&ui, "Дождитесь окончания операции: она меняет ключи", true);
             slint::CloseRequestResponse::KeepWindowShown
         } else {
@@ -778,7 +775,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
         }
         None => spawn(&ui, "Читаю диск K и хранилища пользователей…", false, || {
             // распакованные ключи прошлых импортов, если окно тогда упало или его закрыли; под мьютексом —
-            // импорт в другом окне RCF может идти прямо сейчас
+            // другое окно RCF может прямо сейчас копировать ключи из такой папки
             if let Ok(_lock) = lock() {
                 let n = archive::sweep_import_tmp(Path::new(ROOT));
                 if n > 0 { log(&format!("Удалены остатки прошлых импортов: {n}")); }
@@ -790,4 +787,6 @@ pub fn run(demo: Option<(World, RevCache)>) {
     ui.run().unwrap();
     // окно закрыто с открытым подтверждением: распакованное удаляется до выхода
     drop(with(|s| s.pending.take()));
+    // обновление под тем же мьютексом как раз меняет exe: выйти между двумя переименованиями — остаться без него
+    let _swap_done = rcf::auto::auto_lock(30_000);
 }

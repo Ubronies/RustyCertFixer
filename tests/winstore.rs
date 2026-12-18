@@ -38,7 +38,7 @@ fn prov_for_maps_algorithms() {
 fn profiles_list_reads_profile_list() {
     let ps = profiles::list();
     assert!(!ps.is_empty());
-    assert!(ps.iter().all(|p| p.sid.starts_with("S-1-5-21-") && p.path.is_dir()));
+    assert!(ps.iter().all(|p| p.sid.starts_with("S-1-") && p.path.is_dir()));
 }
 
 #[test]

@@ -28,20 +28,21 @@ fn expand(s: &str) -> String {
     String::from_utf16_lossy(&buf[..n - 1])
 }
 
-/// Профили доменных и локальных пользователей (S-1-5-21-*) с существующей папкой. Без NTUSER.DAT профиль пустой:
-/// пропускаем, иначе RegLoadKeyW создал бы этот файл.
+/// Профили пользователей: доменных и локальных (S-1-5-21-*), Entra ID (S-1-12-1-*) — с существующей папкой. Без
+/// NTUSER.DAT и без загруженного куста профиль пустой: пропускаем, иначе RegLoadKeyW создал бы этот файл.
 pub fn list() -> Vec<Profile> {
     let Ok(root) = reg_open(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", KEY_READ) else {
         return vec![];
     };
     reg_subkeys(root.0)
         .into_iter()
-        .filter(|s| s.starts_with("S-1-5-21-") && !s.contains('.')) // *.bak — остатки сломанных профилей
+        .filter(|s| (s.starts_with("S-1-5-21-") || s.starts_with("S-1-12-1-")) && !s.contains('.')) // *.bak — остатки сломанных профилей
         .filter_map(|sid| {
             let k = reg_open(root.0, &sid, KEY_READ).ok()?;
             let path = PathBuf::from(expand(&reg_get_string(k.0, "ProfileImagePath")?));
             let no_hive = std::fs::metadata(path.join("NTUSER.DAT")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-            (path.is_dir() && !no_hive).then_some(Profile { sid, path })
+            let empty = no_hive && reg_open(HKEY_USERS, &sid, KEY_READ).is_err();
+            (path.is_dir() && !empty).then_some(Profile { sid, path })
         })
         .collect()
 }
