@@ -721,7 +721,7 @@ impl Effects for RealEffects {
         let out = dir.join("export.reg");
         let r = self.export_to(loc_or_key, &out).and_then(|()| fs::read(&out).map_err(|e| e.to_string()));
         let _ = fs::remove_dir_all(&dir);
-        r
+        r.map(|b| crate::backup::reg_for_sid(&b, loc_or_key))
     }
 }
 

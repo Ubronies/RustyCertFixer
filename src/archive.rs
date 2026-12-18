@@ -1,7 +1,7 @@
-//! Импорт ключей из архива (zip, rar) или папки: распаковка, поиск контейнеров, копирование на K под правильными именами.
-use crate::backup::Backup;
+//! Импорт ключей из архива (zip, rar) или папки: распаковка архива, поиск контейнеров, копирование на K под правильными именами.
+use crate::backup::{Backup, tree};
 use crate::cert::{CertInfo, find_in_header};
-use crate::container::{encode_name_key, scan};
+use crate::container::{FILES, encode_name_key, scan};
 use crate::naming::{container_name, folder_name};
 use crate::ops::{Action, Effects, RealEffects, World, execute_with, plan_install};
 use std::collections::HashSet;
@@ -16,7 +16,6 @@ pub struct ImportItem {
 }
 
 const NO_7Z: &str = "Архивы 7z и архивы с паролем не поддерживаются: распакуйте вручную и укажите папку";
-const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
 
 fn cp866(b: &[u8]) -> String {
     b.iter().map(|&c| match c {
@@ -75,7 +74,6 @@ fn copy_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Тип по сигнатуре, расширение — только для 7z.
 pub fn extract(path: &Path, into: &Path) -> Result<(), String> {
-    if path.is_dir() { return copy_dir(path, into).map_err(|e| e.to_string()); }
     let mut head = [0u8; 8];
     let n = fs::File::open(path).and_then(|mut f| f.read(&mut head)).map_err(|e| format!("{}: {e}", path.display()))?;
     let head = &head[..n];
@@ -139,6 +137,13 @@ fn extract_rar(path: &Path, into: &Path) -> Result<(), String> {
         write_file(into, &rel, &data)?;
         ar = next;
     }
+}
+
+/// Контейнеры из архива (распаковывается в `tmp`) или прямо из папки: её не копируем — выбрать могут и сам диск K.
+pub fn find_source(path: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
+    if path.is_dir() { return Ok(find_containers(path)); }
+    extract(path, tmp)?;
+    Ok(find_containers(tmp))
 }
 
 fn is_container(d: &Path) -> bool { d.join("header.key").is_file() && d.join("name.key").is_file() }
@@ -228,6 +233,11 @@ fn place(src: &Path, root: &Path, folder: &str, name_key: &[u8]) -> Result<(), S
 
 pub fn import_with(w: &World, items: &[ImportItem], log: &mut dyn FnMut(&str), eff: &mut dyn Effects) -> Result<PathBuf, String> {
     if items.is_empty() { return Err("нечего импортировать".into()); }
+    let total = items.len();
+    // занятая папка не мешает остальным
+    let items: Vec<&ImportItem> = items.iter().filter(|it| tree(&it.src, "")
+        .inspect_err(|e| log(&format!("{}: не скопирован: {e}", folder_of(&it.src)))).is_ok()).collect();
+    if items.is_empty() { return Err("ничего не скопировано, причины в журнале".into()); }
     // копия полученного: «любое изменение через zip»
     let mut b = Backup::begin(&w.root, "import", w.now).map_err(|e| e.to_string())?;
     let mut manifest = String::from("Импорт ключей. Источники:\n");
@@ -241,7 +251,7 @@ pub fn import_with(w: &World, items: &[ImportItem], log: &mut dyn FnMut(&str), e
         .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     taken.extend(w.containers.iter().map(|c| c.name.clone()));
     let mut thumbs = HashSet::new();
-    for it in items {
+    for it in &items {
         let f = folder_of(&it.src);
         let name = container_name(&it.cert, &taken);
         let (Some(folder), Some(key)) = (folder_name(&it.cert, &taken), encode_name_key(&name)) else {
@@ -258,11 +268,16 @@ pub fn import_with(w: &World, items: &[ImportItem], log: &mut dyn FnMut(&str), e
             Err(e) => log(&format!("{f}: не скопирован: {e}")),
         }
     }
-    if thumbs.is_empty() { return Err("ничего не скопировано".into()); }
+    if thumbs.is_empty() { return Err("ничего не скопировано, причины в журнале".into()); }
     let w2 = World { containers: scan(&w.root).map_err(|e| e.to_string())?, ..w.clone() };
     let acts: Vec<Action> = plan_install(&w2).into_iter()
         .filter(|a| matches!(a, Action::Install { thumb, .. } if thumbs.contains(thumb))).collect();
-    if acts.is_empty() { return Ok(backup); }
-    execute_with(&w2, &acts, "install", log, eff).map_err(|e| format!(
-        "{e}. Скопировано папок: {}, копия полученного: {}", thumbs.len(), backup.display()))
+    let mut errs = vec![];
+    if thumbs.len() < total { errs.push(format!("не скопировано {} из {total}, причины в журнале", total - thumbs.len())); }
+    let mut zip = backup.clone();
+    if !acts.is_empty() {
+        match execute_with(&w2, &acts, "install", log, eff) { Ok(z) => zip = z, Err(e) => errs.push(e) }
+    }
+    if errs.is_empty() { return Ok(zip); }
+    Err(format!("{}. Скопировано папок: {}, копия полученного: {}", errs.join("; "), thumbs.len(), backup.display()))
 }

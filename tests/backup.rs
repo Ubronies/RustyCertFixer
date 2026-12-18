@@ -90,6 +90,14 @@ fn export_reg_writes_utf16() {
     assert!(export_reg(r"HKCU\Нет\Такого\Ключа", &d.path().join("x.reg")).is_err());
 }
 
+#[test]
+fn reg_of_unloaded_profile_points_to_its_sid() {
+    let utf16 = |s: &str| -> Vec<u8> { [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect() };
+    let sid = "S-1-5-21-1-1-1-1001";
+    let b = utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_USERS\\RCF_{sid}\\Software\\X]\r\n\"Имя\"=hex:01\r\n"));
+    assert_eq!(reg_for_sid(&b, sid), utf16(&format!("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_USERS\\{sid}\\Software\\X]\r\n\"Имя\"=hex:01\r\n")));
+}
+
 fn backup_files(root: &std::path::Path) -> usize {
     fs::read_dir(root.join("_RCF/backup")).unwrap().count()
 }

@@ -187,6 +187,19 @@ fn verify(path: &Path, added: &HashMap<String, Vec<u8>>) -> io::Result<()> {
     Ok(())
 }
 
+/// Куст не вошедшего пользователя выгружается под временным именем `HKU\RCF_<SID>`; в копии нужен настоящий путь,
+/// иначе .reg потом некуда вернуть.
+pub fn reg_for_sid(reg: &[u8], sid: &str) -> Vec<u8> {
+    let le = |s: String| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let (from, to) = (le(format!(r"[HKEY_USERS\RCF_{sid}\")), le(format!(r"[HKEY_USERS\{sid}\")));
+    let mut out = Vec::with_capacity(reg.len());
+    let mut i = 0;
+    while i < reg.len() {
+        if reg[i..].starts_with(&from) { out.extend(&to); i += from.len(); } else { out.push(reg[i]); i += 1; }
+    }
+    out
+}
+
 /// `reg.exe export "<key>" out /y`; код возврата не 0 — Err с текстом stderr.
 pub fn export_reg(key: &str, out: &Path) -> io::Result<()> {
     let mut c = std::process::Command::new(

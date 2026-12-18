@@ -90,7 +90,8 @@ pub fn list(loc: &StoreLoc) -> Result<Vec<StoredCert>, String> {
     Ok(out)
 }
 
-/// Добавить сертификат с привязкой к ключу; существующий с тем же отпечатком заменяется.
+/// Добавить сертификат с привязкой к ключу; существующий с тем же отпечатком заменяется,
+/// его прочие свойства («понятное имя» и т. п.) остаются.
 pub fn add(loc: &StoreLoc, der: &[u8], prov: &ProvInfo) -> Result<(), String> {
     let st = open(loc, true)?.unwrap();
     let (cont, name) = (wide(&prov.container), wide(&prov.prov_name));
@@ -105,7 +106,7 @@ pub fn add(loc: &StoreLoc, der: &[u8], prov: &ProvInfo) -> Result<(), String> {
     };
     let mut ctx: *mut CERT_CONTEXT = std::ptr::null_mut();
     // SAFETY: der — валидный срез, ctx — выходной параметр
-    if unsafe { CertAddEncodedCertificateToStore(st.h, X509_ASN_ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_REPLACE_EXISTING, &mut ctx) } == 0 {
+    if unsafe { CertAddEncodedCertificateToStore(st.h, X509_ASN_ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_REPLACE_EXISTING_INHERIT_PROPERTIES, &mut ctx) } == 0 {
         return Err(format!("добавление сертификата: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: info и обе строки живут до конца вызова; Set копирует данные

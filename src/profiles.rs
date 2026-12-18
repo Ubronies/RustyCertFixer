@@ -27,7 +27,8 @@ fn expand(s: &str) -> String {
     String::from_utf16_lossy(&buf[..n - 1])
 }
 
-/// Профили доменных и локальных пользователей (S-1-5-21-*) с существующей папкой.
+/// Профили доменных и локальных пользователей (S-1-5-21-*) с существующей папкой. Без NTUSER.DAT профиль пустой:
+/// пропускаем, иначе RegLoadKeyW создал бы этот файл.
 pub fn list() -> Vec<Profile> {
     let Ok(root) = reg_open(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", KEY_READ) else {
         return vec![];
@@ -38,7 +39,8 @@ pub fn list() -> Vec<Profile> {
         .filter_map(|sid| {
             let k = reg_open(root.0, &sid, KEY_READ).ok()?;
             let path = PathBuf::from(expand(&reg_get_string(k.0, "ProfileImagePath")?));
-            path.is_dir().then_some(Profile { sid, path })
+            let no_hive = std::fs::metadata(path.join("NTUSER.DAT")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            (path.is_dir() && !no_hive).then_some(Profile { sid, path })
         })
         .collect()
 }

@@ -13,7 +13,8 @@ pub struct Container {
     pub cert_from_cer: bool,
 }
 
-const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
+/// Без любого из них контейнер неполный.
+pub const FILES: [&str; 6] = ["header.key", "name.key", "masks.key", "masks2.key", "primary.key", "primary2.key"];
 
 /// Только первый уровень; `_RCF`, ссылки (junction, symlink) и папки без `name.key` пропускаются.
 pub fn scan(root: &Path) -> std::io::Result<Vec<Container>> {

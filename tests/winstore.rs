@@ -50,22 +50,28 @@ fn store_list_ok() {
     list(&StoreLoc::UserHive(HKEY_CURRENT_USER)).unwrap();
 }
 
-/// Удаляет весь временный раздел HKCU\Software\RCF_TEST (и при сбое теста).
-struct Scratch;
+/// Временный «куст» в HKCU\Software, у каждого теста свой (тесты идут параллельно); удаляется и при сбое теста.
+struct Scratch { path: String, key: rcf::winsys::Key }
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let path = format!(r"Software\RCF_TEST_{}_{tag}", std::process::id());
+        let key = rcf::winsys::reg_create(HKEY_CURRENT_USER, &path, KEY_ALL_ACCESS).unwrap();
+        Scratch { path, key }
+    }
+    fn loc(&self) -> StoreLoc { StoreLoc::UserHive(self.key.0) }
+}
 impl Drop for Scratch {
     fn drop(&mut self) {
         // SAFETY: чистим только собственный тестовый раздел
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, rcf::winsys::wide(r"Software\RCF_TEST").as_ptr()); }
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, rcf::winsys::wide(&self.path).as_ptr()); }
     }
 }
 
 /// Не трогает настоящее «Личное»: корень куста — временный раздел в HKCU.
 #[test]
 fn store_roundtrip_in_temp_hive() {
-    let _g = Scratch;
-    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let root = rcf::winsys::reg_create(HKEY_CURRENT_USER, &format!(r"Software\RCF_TEST\{}_{n}", std::process::id()), KEY_ALL_ACCESS).unwrap();
-    let loc = StoreLoc::UserHive(root.0);
+    let g = Scratch::new("roundtrip");
+    let loc = g.loc();
     let der = make_cert(Spec::default());
     let c = parse_der(&der).unwrap();
     let prov = prov_for(&c, r"FAT12\1234_LABEL\Folder\0001");
@@ -106,4 +112,54 @@ fn unique_name_of_real_container() {
     let fqcn = std::env::var("RCF_FQCN").unwrap();
     let u = unique_name(&fqcn, 80).unwrap();
     assert!(u.starts_with("FAT12\\"), "форма: {}", u.len());
+}
+
+/// «Понятное имя», заданное в Windows, переживает перевод ссылки на новую папку.
+#[test]
+fn friendly_name_survives_relink() {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let g = Scratch::new("friendly");
+    let loc = g.loc();
+    let der = make_cert(Spec::default());
+    let c = parse_der(&der).unwrap();
+    add(&loc, &der, &prov_for(&c, "old")).unwrap();
+    // SAFETY: раздел, хранилище и контекст живут до конца блока; строка с нулём
+    let friendly = |set: bool| unsafe {
+        let k = rcf::winsys::reg_open(g.key.0, r"Software\Microsoft\SystemCertificates\My", KEY_ALL_ACCESS).unwrap();
+        let st = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k.0 as *const _);
+        let ctx = CertEnumCertificatesInStore(st, std::ptr::null());
+        assert!(!ctx.is_null());
+        if set {
+            let w = rcf::winsys::wide("Основная");
+            let b = CRYPT_INTEGER_BLOB { cbData: (w.len() * 2) as u32, pbData: w.as_ptr() as *mut u8 };
+            assert_ne!(CertSetCertificateContextProperty(ctx, CERT_FRIENDLY_NAME_PROP_ID, 0, &b as *const _ as *const _), 0);
+        }
+        let mut len = 0u32;
+        let has = CertGetCertificateContextProperty(ctx, CERT_FRIENDLY_NAME_PROP_ID, std::ptr::null_mut(), &mut len) != 0;
+        CertFreeCertificateContext(ctx);
+        CertCloseStore(st, 0);
+        has
+    };
+    assert!(friendly(true));
+    add(&loc, &der, &prov_for(&c, "new")).unwrap();
+    assert!(friendly(false));
+    assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "new");
+}
+
+/// Как в README: удалённый сертификат возвращается вместе со ссылкой на ключ двойным щелчком по .reg из копии.
+#[test]
+fn removed_cert_is_restored_from_reg_export() {
+    let g = Scratch::new("restore");
+    let loc = g.loc();
+    let der = make_cert(Spec::default());
+    let c = parse_der(&der).unwrap();
+    add(&loc, &der, &prov_for(&c, "x")).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let reg = t.path().join("0.reg");
+    rcf::backup::export_reg(&format!(r"HKCU\{}\Software\Microsoft\SystemCertificates\My", g.path), &reg).unwrap();
+    remove(&loc, &c.thumbprint).unwrap();
+    assert!(list(&loc).unwrap().is_empty());
+    assert!(std::process::Command::new(rcf::winsys::system_dir().join("reg.exe")).arg("import").arg(&reg).output().unwrap().status.success());
+    let l = list(&loc).unwrap();
+    assert_eq!((l.len(), l[0].prov.as_ref().unwrap().container.as_str()), (1, "x"));
 }

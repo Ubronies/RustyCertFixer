@@ -221,13 +221,18 @@ fn unknown_format_rejected() {
 }
 
 #[test]
-fn extract_folder_copies_recursively() {
+fn folder_is_searched_in_place() {
     let t = tempfile::tempdir().unwrap();
-    let c = mk(&t.path().join("src"), "k1", &der(VALID), true);
-    let out = t.path().join("out");
-    extract(&t.path().join("src"), &out).unwrap();
-    assert!(out.join("k1/backup (1)/old.key").exists());
-    assert_eq!(fs::read(out.join("k1/header.key")).unwrap(), fs::read(c.join("header.key")).unwrap());
+    let root = t.path();
+    let c = mk(root, "k1", &der(VALID), true);
+    // выбран сам диск K: временная папка лежит внутри него, копирование ушло бы в себя
+    let tmp = root.join("_RCF/tmp/import-20261218-120000");
+    assert_eq!(find_source(root, &tmp).unwrap(), vec![c]);
+    assert!(!tmp.exists());
+    // архив распаковывается во временную папку
+    let z = root.join("in.zip");
+    make_zip(&z, &[("a/header.key", b"1"), ("a/name.key", b"2")], false);
+    assert_eq!(find_source(&z, &tmp).unwrap(), vec![tmp.join("a")]);
 }
 
 #[test]
@@ -469,4 +474,26 @@ fn tmp_dir_removed_on_drop_and_leftovers_swept() {
     assert_eq!(sweep_import_tmp(t.path()), 1);
     assert!(!left.exists() && other.exists());
     assert_eq!(sweep_import_tmp(&t.path().join("nope")), 0);
+}
+
+#[test]
+fn partial_import_is_an_error() {
+    let t = tempfile::tempdir().unwrap();
+    let (src, root) = (t.path().join("src"), t.path().join("K"));
+    fs::create_dir_all(&root).unwrap();
+    let (a, b) = (mk(&src, "k1", &der(VALID), true), mk(&src, "k2", &der(VALID), true));
+    let w = world(&root, vec![("LocalMachine", vec![])]);
+    let (items, _) = plan_import(&w, &[a, b]);
+    // источник второго ключа занят другой программой
+    use std::os::windows::fs::OpenOptionsExt;
+    let hold = fs::OpenOptions::new().read(true).share_mode(0).open(items[1].src.join("masks.key")).unwrap();
+    let mut eff = Fake { root: root.clone(), calls: vec![], fail_add: false };
+    let mut log = vec![];
+    let e = import_with(&w, &items, &mut |m| log.push(m.to_string()), &mut eff).unwrap_err();
+    assert!(e.contains("не скопировано 1 из 2") && e.contains("_import.zip"), "{e}");
+    assert!(log.iter().any(|m| m.contains("masks.key")), "{log:?}");
+    // первый ключ при этом скопирован и установлен
+    assert_eq!(scan(&root).unwrap().len(), 1);
+    assert_eq!(eff.calls.iter().filter(|c| c.starts_with("add")).count(), 1, "{:?}", eff.calls);
+    drop(hold);
 }
