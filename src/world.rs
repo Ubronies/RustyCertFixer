@@ -28,7 +28,7 @@ pub fn load_world(root: &Path, now: OffsetDateTime, log: &mut dyn FnMut(&str)) -
     };
     let mut profiles = crate::profiles::list();
     let (mut stores, mut incomplete) = (vec![], vec![]);
-    profiles.retain(|p| match crate::profiles::with_hive(p, |h, _| crate::store::list(&StoreLoc::UserHive(h))) {
+    profiles.retain(|p| match crate::profiles::with_hive(p, |l, _| crate::store::list(l)) {
         Ok(Ok(v)) => { stores.push((p.sid.clone(), v)); true }
         Ok(Err(e)) | Err(e) => {
             let what = format!("профиль {}", p.path.display());

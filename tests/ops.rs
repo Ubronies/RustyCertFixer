@@ -103,10 +103,10 @@ impl Effects for Fake {
         self.calls.push(format!("regrm {key_path}"));
         Ok(())
     }
-    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> {
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         self.calls.push(format!("export {loc_or_key}"));
         if self.fail_export == Some(loc_or_key) { return Err("куст занят".into()); }
-        Ok(format!("fake {loc_or_key}").into_bytes())
+        Ok(vec![(".reg".into(), format!("fake {loc_or_key}").into_bytes()), ("/AB12".into(), b"cert".to_vec())])
     }
 }
 
@@ -315,7 +315,7 @@ fn execute_rename_relinks_and_backs_up() {
     assert_eq!(read_name_key(&fs::read(r.join(new_folder).join("name.key")).unwrap()).as_deref(), Some(new_name.as_str()));
     assert_eq!(fake.calls, vec![format!("export {S1}"), format!("add {S1} {}", uniq(new_folder))]);
     let names = zip_names(&zip);
-    for n in ["keys/abcd.000/name.key", "keys/abcd.000/backup (1)/old.key", "reg/0.reg", "manifest.txt"] {
+    for n in ["keys/abcd.000/name.key", "keys/abcd.000/backup (1)/old.key", "reg/0.reg", "reg/0/AB12", "manifest.txt"] {
         assert!(names.iter().any(|x| x == n), "{n} not in {names:?}");
     }
 }

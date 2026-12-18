@@ -1,6 +1,7 @@
 //! Профили пользователей Windows и доступ к их кустам реестра.
+use crate::store::StoreLoc;
 use crate::winsys::{Key, reg_get_string, reg_open, reg_subkeys, wide};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
@@ -43,6 +44,22 @@ pub fn list() -> Vec<Profile> {
             (path.is_dir() && !no_hive).then_some(Profile { sid, path })
         })
         .collect()
+}
+
+/// Папка «Личного» пользователя: `<его AppData>\Microsoft\SystemCertificates\My`. AppData берём из его куста (её
+/// могли перенести, в том числе на сервер); недоступна — Err, а не «сертификатов нет».
+pub fn my_dir(hive: HKEY, home: &Path) -> Result<PathBuf, String> {
+    let raw = reg_open(hive, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", KEY_READ).ok()
+        .and_then(|k| reg_get_string(k.0, "AppData")).unwrap_or_else(|| r"%USERPROFILE%\AppData\Roaming".into());
+    // свои переменные у процесса другие — раскрываем сами, чужую не угадываем
+    let data = match raw.split_at_checked(13) {
+        Some((v, rest)) if v.eq_ignore_ascii_case("%USERPROFILE%") => PathBuf::from(format!("{}{rest}", home.display())),
+        _ => PathBuf::from(&raw),
+    };
+    if data.to_string_lossy().contains('%') || (!data.starts_with(home) && !data.is_dir()) {
+        return Err(format!("папка AppData недоступна: {raw}"));
+    }
+    Ok(data.join(r"Microsoft\SystemCertificates\My"))
 }
 
 fn enable_privileges() {
@@ -98,9 +115,10 @@ pub fn sweep_leftovers() -> Vec<String> {
 
 /// Выполнить `f` с кустом пользователя: уже загруженный `HKU\<SID>` или временно загруженный NTUSER.DAT.
 /// Второй аргумент — путь куста в виде для `reg export`.
-pub fn with_hive<T>(p: &Profile, f: impl FnOnce(HKEY, &str) -> T) -> Result<T, String> {
+pub fn with_hive<T>(p: &Profile, f: impl FnOnce(&StoreLoc, &str) -> T) -> Result<T, String> {
+    let loc = |h| my_dir(h, &p.path).map(|d| StoreLoc::UserHive(h, d));
     if let Ok(k) = reg_open(HKEY_USERS, &p.sid, KEY_READ | KEY_WRITE) {
-        return Ok(f(k.0, &format!("HKU\\{}", p.sid)));
+        return Ok(f(&loc(k.0)?, &format!("HKU\\{}", p.sid)));
     }
     enable_privileges();
     let name = format!("RCF_{}", p.sid);
@@ -117,5 +135,5 @@ pub fn with_hive<T>(p: &Profile, f: impl FnOnce(HKEY, &str) -> T) -> Result<T, S
     let mut g = Loaded { key: None, name };
     g.key = Some(reg_open(HKEY_USERS, &g.name, KEY_READ | KEY_WRITE).map_err(|e| format!("не открыть загруженный куст (код {e})"))?);
     let h = g.key.as_ref().map(|k| k.0).unwrap();
-    Ok(f(h, &format!("HKU\\{}", g.name)))
+    Ok(f(&loc(h)?, &format!("HKU\\{}", g.name)))
 }

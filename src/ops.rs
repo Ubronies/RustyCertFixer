@@ -54,8 +54,8 @@ pub trait Effects {
     fn store_add(&mut self, loc: &str, der: &[u8], prov: &ProvInfo) -> Result<(), String>;
     fn store_remove(&mut self, loc: &str, thumb: &[u8; 20]) -> Result<(), String>;
     fn reg_remove(&mut self, key_path: &str) -> Result<(), String>;
-    /// Содержимое .reg ветки. `loc_or_key`: SID, "LocalMachine" (ветка `My`) или `HKLM\...` (контейнер в реестре).
-    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String>;
+    /// Ветка для копии: (окончание имени в zip, содержимое) — `.reg` и файлы сертификатов пользователя. `loc_or_key`: SID, "LocalMachine" (ветка `My`) или `HKLM\...` (контейнер в реестре).
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<(String, Vec<u8>)>, String>;
 }
 
 /// `FAT12\VOL_LABEL\FOLDER\ABCD` → `FAT12\VOL_LABEL`.
@@ -497,9 +497,9 @@ pub fn execute_with(w: &World, a: &[Action], action_name: &str, log: &mut dyn Fn
     let mut backed: HashSet<String> = HashSet::new();
     for (n, what) in locs.iter().map(String::as_str).chain(keys.iter().copied()).enumerate() {
         match eff.export_branch(what) {
-            Ok(bytes) => {
-                b.add_bytes(&format!("reg/{n}.reg"), &bytes).map_err(fail)?;
-                map.push(format!("reg/{n}.reg = {what}"));
+            Ok(parts) => {
+                for (name, bytes) in &parts { b.add_bytes(&format!("reg/{n}{name}"), bytes).map_err(fail)?; }
+                map.push(format!("reg/{n}.reg{} = {}", if parts.len() > 1 { format!(", reg/{n}/") } else { String::new() }, w.loc_name(what)));
                 backed.insert(what.to_string());
             }
             // занятый куст пользователя, контейнер в реестре: пропускаем (без копии их шаг не пройдёт), остальное делаем
@@ -696,7 +696,7 @@ impl RealEffects {
             return f(&StoreLoc::LocalMachine, r"HKLM\SOFTWARE\Microsoft\SystemCertificates\My");
         }
         let p = self.profiles.iter().find(|p| p.sid.eq_ignore_ascii_case(loc)).ok_or(format!("профиль {loc} не найден"))?;
-        crate::profiles::with_hive(p, |h, path| f(&StoreLoc::UserHive(h), &format!(r"{path}\Software\Microsoft\SystemCertificates\My")))?
+        crate::profiles::with_hive(p, |l, path| f(l, &format!(r"{path}\Software\Microsoft\SystemCertificates\My")))?
     }
 }
 
@@ -716,28 +716,39 @@ impl Effects for RealEffects {
         crate::cpreg::remove(&RegContainer { key_path: key_path.into(), name: String::new(), cert: None })
     }
     /// reg.exe пишет в новую папку под `ProgramData\RCF\tmp` (не в общий Temp под угадываемым именем).
-    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> {
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         let dir = crate::winsys::fresh_tmp("reg")?;
         let out = dir.join("export.reg");
-        let r = self.export_to(loc_or_key, &out).and_then(|()| fs::read(&out).map_err(|e| e.to_string()));
+        let r = self.export_to(loc_or_key, &out).and_then(|mut files| {
+            files.push((".reg".into(), crate::backup::reg_for_sid(&fs::read(&out).map_err(|e| e.to_string())?, loc_or_key)));
+            Ok(files)
+        });
         let _ = fs::remove_dir_all(&dir);
-        r.map(|b| crate::backup::reg_for_sid(&b, loc_or_key))
+        r
     }
 }
 
 impl RealEffects {
-    fn export_to(&self, loc_or_key: &str, out: &Path) -> Result<(), String> {
+    /// Пишет .reg в `out`, возвращает файлы сертификатов пользователя.
+    fn export_to(&self, loc_or_key: &str, out: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
         if loc_or_key.starts_with(r"HKLM\") {
-            return crate::backup::export_reg(loc_or_key, out).map_err(|e| e.to_string());
+            return crate::backup::export_reg(loc_or_key, out).map(|()| vec![]).map_err(|e| e.to_string());
         }
         self.on(loc_or_key, |l, my| {
             use windows_sys::Win32::System::Registry::KEY_READ;
-            // у пользователя ещё нет «Личного»: выгружать нечего, кладём пустой .reg
-            if let crate::store::StoreLoc::UserHive(h) = l
-                && let Err(2) = crate::winsys::reg_open(*h, r"Software\Microsoft\SystemCertificates\My", KEY_READ) {
-                return fs::write(out, "Windows Registry Editor Version 5.00\r\n").map_err(|e| e.to_string());
+            let mut files = vec![];
+            if let crate::store::StoreLoc::UserHive(h, dir) = l {
+                for (name, path, _) in crate::store::cert_files(dir)?.into_iter().filter(|f| !f.2) {
+                    files.push((name, fs::read(path).map_err(|e| e.to_string())?));
+                }
+                // у пользователя ещё нет «Личного» в реестре: выгружать нечего, кладём пустой .reg
+                if let Err(2) = crate::winsys::reg_open(*h, r"Software\Microsoft\SystemCertificates\My", KEY_READ) {
+                    fs::write(out, "Windows Registry Editor Version 5.00\r\n").map_err(|e| e.to_string())?;
+                    return Ok(files);
+                }
             }
-            crate::backup::export_reg(my, out).map_err(|e| e.to_string())
+            crate::backup::export_reg(my, out).map_err(|e| e.to_string())?;
+            Ok(files)
         })
     }
 }

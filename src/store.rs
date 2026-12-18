@@ -2,6 +2,7 @@
 use crate::cert::{CertInfo, KeyAlg, parse_der};
 use crate::winsys::{Key, from_wide, reg_create, reg_open, wide};
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Security::Cryptography::*;
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::Registry::{HKEY, KEY_READ, KEY_WRITE};
@@ -21,7 +22,9 @@ pub struct StoredCert {
 }
 
 pub enum StoreLoc {
-    UserHive(HKEY),
+    /// Куст пользователя и папка его «Личного» (`profiles::my_dir`): сертификаты пользователей Windows держит в
+    /// файлах `Certificates\<отпечаток>` этой папки, в реестре — только не перенесённые туда старые.
+    UserHive(HKEY, PathBuf),
     LocalMachine,
 }
 
@@ -39,22 +42,41 @@ impl Drop for Store {
     }
 }
 
-/// `None` — хранилища нет и `create` не просили (для чтения это «пусто»).
-/// «Локальный компьютер» открывается так же, через раздел `HKLM\SOFTWARE\Microsoft\SystemCertificates\My`:
+/// Файлы сертификатов пользователя, как в `backup::tree`; папки нет — пусто. Занятый файл — Err: Windows молча
+/// показала бы хранилище без него.
+pub fn cert_files(my: &Path) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    let dir = my.join("Certificates");
+    match std::fs::metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        _ => crate::backup::tree(&dir, "").map_err(|e| e.to_string()),
+    }
+}
+
+/// `None` — хранилища нет (только при чтении, это «пусто»). Чтение ничего не меняет; при записи Windows сама
+/// переносит сертификаты пользователя, оставшиеся в реестре, в файлы.
+/// «Локальный компьютер» открывается через раздел `HKLM\SOFTWARE\Microsoft\SystemCertificates\My`:
 /// ровно та ветка, что уходит в zip-копию (системное хранилище добавило бы ещё групповую политику и т.п.).
-fn open(loc: &StoreLoc, create: bool) -> Result<Option<Store>, String> {
-    let root = match loc {
-        StoreLoc::UserHive(root) => *root,
-        StoreLoc::LocalMachine => windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+fn open(loc: &StoreLoc, write: bool) -> Result<Option<Store>, String> {
+    let (root, dir) = match loc {
+        StoreLoc::UserHive(root, dir) => (*root, Some(dir)),
+        StoreLoc::LocalMachine => (windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE, None),
     };
-    let key = if create { reg_create(root, MY_KEY, KEY_READ | KEY_WRITE) } else { reg_open(root, MY_KEY, KEY_READ | KEY_WRITE) };
+    let files = dir.map_or(Ok(vec![]), |d| cert_files(d))?;
+    let key = if write || !files.is_empty() { reg_create(root, MY_KEY, KEY_READ | KEY_WRITE) } else { reg_open(root, MY_KEY, KEY_READ) };
     let key = match key {
         Ok(k) => k,
-        Err(2) if !create => return Ok(None), // ERROR_FILE_NOT_FOUND
+        Err(2) => return Ok(None), // ERROR_FILE_NOT_FOUND
         Err(e) => return Err(format!("раздел «Личное» не открыт (код {e})")),
     };
-    // SAFETY: pvPara — открытый HKEY, живёт дольше хранилища (поле _key)
-    let h = unsafe { CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, key.0 as *const c_void) };
+    let ro = if write { 0 } else { CERT_STORE_READONLY_FLAG };
+    let wdir = wide(&dir.map_or(Default::default(), |d| d.to_string_lossy()));
+    let para = CERT_REGISTRY_STORE_ROAMING_PARA { hKey: key.0, pwszStoreDirectory: wdir.as_ptr() as *mut u16 };
+    let (flags, pv) = match dir {
+        Some(_) => (ro | CERT_REGISTRY_STORE_ROAMING_FLAG, &para as *const _ as *const c_void),
+        None => (ro, key.0 as *const c_void),
+    };
+    // SAFETY: pvPara — открытый HKEY (живёт дольше хранилища: поле _key) или структура с ним, живая до конца вызова
+    let h = unsafe { CertOpenStore(CERT_STORE_PROV_REG, 0, 0, flags, pv) };
     if h.is_null() { return Err(format!("CertOpenStore: {}", std::io::Error::last_os_error())); }
     Ok(Some(Store { h, _key: key }))
 }
@@ -120,7 +142,7 @@ pub fn add(loc: &StoreLoc, der: &[u8], prov: &ProvInfo) -> Result<(), String> {
 
 /// Удалить сертификат по отпечатку; отсутствие — не ошибка.
 pub fn remove(loc: &StoreLoc, thumb: &[u8; 20]) -> Result<(), String> {
-    let Some(st) = open(loc, false)? else { return Ok(()) };
+    let st = open(loc, true)?.unwrap();
     let blob = CRYPT_INTEGER_BLOB { cbData: 20, pbData: thumb.as_ptr() as *mut u8 };
     loop {
         // SAFETY: blob живёт до конца вызова

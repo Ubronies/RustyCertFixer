@@ -68,7 +68,7 @@ impl Effects for Fake {
         self.calls.push(format!("regrm {key_path}"));
         Ok(())
     }
-    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<u8>, String> { Ok(format!("fake {loc_or_key}").into_bytes()) }
+    fn export_branch(&mut self, loc_or_key: &str) -> Result<Vec<(String, Vec<u8>)>, String> { Ok(vec![(".reg".into(), format!("fake {loc_or_key}").into_bytes())]) }
 }
 fn fake(root: &Path) -> Fake { Fake { root: root.into(), calls: vec![], fail_add: false } }
 

@@ -46,19 +46,38 @@ fn store_list_current_user_reads_only() {
     store_list_ok();
     let _ = cpreg::list(); // только не паникует
 }
+/// Видим всё, что сама Windows показывает в «Личном» текущего пользователя (она держит его в файлах профиля).
 fn store_list_ok() {
-    list(&StoreLoc::UserHive(HKEY_CURRENT_USER)).unwrap();
+    use windows_sys::Win32::Security::Cryptography::*;
+    let home = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap());
+    let dir = profiles::my_dir(HKEY_CURRENT_USER, &home).unwrap();
+    let ours: Vec<_> = list(&StoreLoc::UserHive(HKEY_CURRENT_USER, dir)).unwrap().iter().map(|s| s.cert.thumbprint).collect();
+    // SAFETY: хранилище открыто здесь же, контексты освобождает перечисление
+    unsafe {
+        let st = CertOpenSystemStoreW(0, rcf::winsys::wide("MY").as_ptr());
+        let mut ctx = std::ptr::null();
+        let mut missed = 0;
+        loop {
+            ctx = CertEnumCertificatesInStore(st, ctx);
+            if ctx.is_null() { break; }
+            let der = std::slice::from_raw_parts((*ctx).pbCertEncoded, (*ctx).cbCertEncoded as usize);
+            missed += parse_der(der).is_ok_and(|c| !ours.contains(&c.thumbprint)) as u32;
+        }
+        CertCloseStore(st, 0);
+        assert_eq!(missed, 0, "из «Личного» не прочитано сертификатов");
+    }
 }
 
 /// Временный «куст» в HKCU\Software, у каждого теста свой (тесты идут параллельно); удаляется и при сбое теста.
-struct Scratch { path: String, key: rcf::winsys::Key }
+struct Scratch { path: String, key: rcf::winsys::Key, files: tempfile::TempDir }
 impl Scratch {
     fn new(tag: &str) -> Scratch {
         let path = format!(r"Software\RCF_TEST_{}_{tag}", std::process::id());
         let key = rcf::winsys::reg_create(HKEY_CURRENT_USER, &path, KEY_ALL_ACCESS).unwrap();
-        Scratch { path, key }
+        Scratch { path, key, files: tempfile::tempdir().unwrap() }
     }
-    fn loc(&self) -> StoreLoc { StoreLoc::UserHive(self.key.0) }
+    fn loc(&self) -> StoreLoc { StoreLoc::UserHive(self.key.0, self.dir()) }
+    fn dir(&self) -> std::path::PathBuf { self.files.path().join("My") }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -126,7 +145,9 @@ fn friendly_name_survives_relink() {
     // SAFETY: раздел, хранилище и контекст живут до конца блока; строка с нулём
     let friendly = |set: bool| unsafe {
         let k = rcf::winsys::reg_open(g.key.0, r"Software\Microsoft\SystemCertificates\My", KEY_ALL_ACCESS).unwrap();
-        let st = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k.0 as *const _);
+        let dir = rcf::winsys::wide(&g.dir().to_string_lossy());
+        let para = CERT_REGISTRY_STORE_ROAMING_PARA { hKey: k.0, pwszStoreDirectory: dir.as_ptr() as *mut _ };
+        let st = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_REGISTRY_STORE_ROAMING_FLAG, &para as *const _ as *const _);
         let ctx = CertEnumCertificatesInStore(st, std::ptr::null());
         assert!(!ctx.is_null());
         if set {
@@ -146,20 +167,85 @@ fn friendly_name_survives_relink() {
     assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "new");
 }
 
-/// Как в README: удалённый сертификат возвращается вместе со ссылкой на ключ двойным щелчком по .reg из копии.
+/// «Личное» пользователя — это файлы профиля: запись, чтение, удаление, а занятый файл — ошибка, а не «пусто».
 #[test]
-fn removed_cert_is_restored_from_reg_export() {
-    let g = Scratch::new("restore");
+fn user_certs_live_in_profile_files() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let g = Scratch::new("files");
     let loc = g.loc();
+    assert!(list(&loc).unwrap().is_empty());
     let der = make_cert(Spec::default());
     let c = parse_der(&der).unwrap();
     add(&loc, &der, &prov_for(&c, "x")).unwrap();
-    let t = tempfile::tempdir().unwrap();
-    let reg = t.path().join("0.reg");
-    rcf::backup::export_reg(&format!(r"HKCU\{}\Software\Microsoft\SystemCertificates\My", g.path), &reg).unwrap();
+    let file = g.dir().join("Certificates").join(c.thumbprint.iter().map(|b| format!("{b:02X}")).collect::<String>());
+    assert!(file.is_file());
+    assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "x");
+    let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    assert!(list(&loc).is_err(), "Windows молча пропускает занятый файл");
+    drop(hold);
+    // как в README: файл из копии, положенный обратно, возвращает сертификат со ссылкой на ключ
+    let copy = std::fs::read(&file).unwrap();
     remove(&loc, &c.thumbprint).unwrap();
-    assert!(list(&loc).unwrap().is_empty());
+    assert!(!file.exists() && list(&loc).unwrap().is_empty());
+    std::fs::write(&file, copy).unwrap();
+    assert_eq!(list(&loc).unwrap()[0].prov.as_ref().unwrap().container, "x");
+}
+
+#[test]
+fn my_dir_follows_redirected_appdata() {
+    let g = Scratch::new("appdata");
+    let home = g.files.path();
+    let my = |base: &std::path::Path| base.join(r"Microsoft\SystemCertificates\My");
+    assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(&home.join(r"AppData\Roaming")));
+    let k = rcf::winsys::reg_create(g.key.0, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders", KEY_ALL_ACCESS).unwrap();
+    let set = |v: &str| {
+        let w = rcf::winsys::wide(v);
+        // SAFETY: раздел открыт, размер в байтах верный
+        assert_eq!(unsafe { windows_sys::Win32::System::Registry::RegSetValueExW(k.0, rcf::winsys::wide("AppData").as_ptr(), 0, 2, w.as_ptr() as *const u8, w.len() as u32 * 2) }, 0);
+    };
+    set(r"%UserProfile%\Moved");
+    assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(&home.join("Moved")));
+    let other = tempfile::tempdir().unwrap();
+    set(&other.path().to_string_lossy());
+    assert_eq!(profiles::my_dir(g.key.0, home).unwrap(), my(other.path()));
+    // сетевая папка недоступна или в пути чужая переменная — профиль не прочитан, а не «пусто»
+    set(&other.path().join("нет").to_string_lossy());
+    assert!(profiles::my_dir(g.key.0, home).is_err());
+    set(r"%USERPROFILE%\%USERNAME%");
+    assert!(profiles::my_dir(g.key.0, home).is_err());
+}
+
+/// Как в README: сертификат, который лежит в реестре («Локальный компьютер», старые профили), возвращается вместе со
+/// ссылкой на ключ двойным щелчком по .reg из копии.
+#[test]
+fn registry_cert_is_restored_from_reg_export() {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let g = Scratch::new("restore");
+    let der = make_cert(Spec::default());
+    {
+        let k = rcf::winsys::reg_create(g.key.0, r"Software\Microsoft\SystemCertificates\My", KEY_ALL_ACCESS).unwrap();
+        let name = rcf::winsys::wide("x");
+        // SAFETY: раздел, строка и контекст живут до конца блока
+        unsafe {
+            let st = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, 0, k.0 as *const _);
+            let mut ctx = std::ptr::null_mut();
+            assert_ne!(CertAddEncodedCertificateToStore(st, X509_ASN_ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_ALWAYS, &mut ctx), 0);
+            let mut info: CRYPT_KEY_PROV_INFO = std::mem::zeroed();
+            (info.pwszContainerName, info.pwszProvName) = (name.as_ptr() as *mut _, name.as_ptr() as *mut _);
+            assert_ne!(CertSetCertificateContextProperty(ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &info as *const _ as *const _), 0);
+            CertFreeCertificateContext(ctx);
+            CertCloseStore(st, 0);
+        }
+    }
+    let linked = || list(&g.loc()).unwrap().iter().map(|s| s.prov.as_ref().unwrap().container.clone()).collect::<Vec<_>>();
+    assert_eq!(linked(), ["x"]);
+    assert!(!g.dir().exists(), "чтение ничего не переносит из реестра в файлы");
+    let my = format!(r"{}\Software\Microsoft\SystemCertificates\My", g.path);
+    let reg = g.files.path().join("0.reg");
+    rcf::backup::export_reg(&format!(r"HKCU\{my}"), &reg).unwrap();
+    // SAFETY: раздел этого же теста
+    assert_eq!(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, rcf::winsys::wide(&my).as_ptr()) }, 0);
+    assert!(linked().is_empty());
     assert!(std::process::Command::new(rcf::winsys::system_dir().join("reg.exe")).arg("import").arg(&reg).output().unwrap().status.success());
-    let l = list(&loc).unwrap();
-    assert_eq!((l.len(), l[0].prov.as_ref().unwrap().container.as_str()), (1, "x"));
+    assert_eq!(linked(), ["x"]);
 }

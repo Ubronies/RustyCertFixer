@@ -59,7 +59,7 @@ impl Effects for Fake {
     }
     fn store_remove(&mut self, loc: &str, _t: &[u8; 20]) -> Result<(), String> { self.calls.push(format!("remove {loc}")); Ok(()) }
     fn reg_remove(&mut self, k: &str) -> Result<(), String> { self.calls.push(format!("regrm {k}")); Ok(()) }
-    fn export_branch(&mut self, k: &str) -> Result<Vec<u8>, String> { Ok(format!("fake {k}").into_bytes()) }
+    fn export_branch(&mut self, k: &str) -> Result<Vec<(String, Vec<u8>)>, String> { Ok(vec![(".reg".into(), format!("fake {k}").into_bytes())]) }
 }
 
 fn zip_names(p: &Path) -> Vec<String> {
