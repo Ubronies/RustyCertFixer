@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "rcf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.2.17",
