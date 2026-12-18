@@ -34,7 +34,6 @@ pub struct World {
     pub stores: Vec<(String, Vec<StoredCert>)>,
     pub reg: Vec<RegContainer>,
     pub now: OffsetDateTime,
-    pub gost_only: bool,
     /// `FAT12\<том>_<метка>` диска `root` (см. `volume_of`). None — привязки в уникальном виде
     /// нельзя отличить от флешки, такие сертификаты не удаляются.
     pub k_volume: Option<String>,
@@ -70,8 +69,6 @@ fn hex(t: &[u8; 20]) -> String { t.iter().map(|b| format!("{b:02X}")).collect() 
 enum Target { KName(String), KFolder(String), Reg(String), Foreign }
 
 impl World {
-    fn wanted(&self, c: &CertInfo) -> bool { c.gost || !self.gost_only }
-
     /// Удаляется: истёк или отзыв подтверждён (`revoked`).
     fn dead(&self, c: &CertInfo) -> bool { c.expires() < self.now || self.revoked.contains(&c.thumbprint) }
 
@@ -163,7 +160,7 @@ impl World {
 
     /// Можно удалять папку: сертификат из header.key истёк или отозван.
     fn deletable(&self, c: &Container) -> bool {
-        !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| self.wanted(ci) && self.dead(ci))
+        !c.cert_from_cer && c.cert.as_ref().is_some_and(|ci| ci.gost && self.dead(ci))
     }
 
     /// Действующий неотозванный сертификат из хранилищ, привязанный к папке (продлённый на тот же ключ): папку не удаляем.
@@ -174,7 +171,7 @@ impl World {
     }
 
     fn reg_deletable(&self, r: &RegContainer) -> bool {
-        container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| self.wanted(ci) && self.dead(ci))
+        container_path_ok(&r.key_path) && r.cert.as_ref().is_some_and(|ci| ci.gost && self.dead(ci))
     }
 }
 
@@ -192,7 +189,7 @@ pub fn plan_rename(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let mut out = vec![];
     for (i, c) in w.containers.iter().enumerate() {
         let Some(ci) = &c.cert else { continue };
-        if !c.complete || !w.wanted(ci) || status(c, w.now, 0, false) == Status::Expired { continue; }
+        if !c.complete || !ci.gost || status(c, w.now, 0, false) == Status::Expired { continue; }
         let names: HashSet<String> = w.containers.iter().enumerate().filter(|(j, _)| *j != i)
             .map(|(_, o)| o.name.clone()).chain(new_names.iter().cloned()).collect();
         let folders: HashSet<String> = disk.iter().chain(w.containers.iter().map(|o| &o.folder))
@@ -222,7 +219,7 @@ pub fn plan_install(w: &World) -> Vec<Action> {
     let mut out = vec![];
     for (i, c) in w.containers.iter().enumerate() {
         let Some(ci) = &c.cert else { continue };
-        if c.cert_from_cer || c.name.is_empty() || !w.wanted(ci) || w.revoked.contains(&ci.thumbprint) || !matches!(status(c, w.now, 0, false), Status::Valid | Status::Soon) {
+        if c.cert_from_cer || c.name.is_empty() || !ci.gost || w.revoked.contains(&ci.thumbprint) || !matches!(status(c, w.now, 0, false), Status::Valid | Status::Soon) {
             continue;
         }
         if dups.get(&ci.thumbprint).is_some_and(|g| primary_of(&w.containers, g) != i) { continue; }
@@ -242,7 +239,7 @@ pub fn revocation_candidates(w: &World) -> Vec<&CertInfo> {
         .map(|s| &s.cert);
     let mut seen = HashSet::new();
     w.containers.iter().filter_map(|c| c.cert.as_ref()).chain(stored)
-        .filter(|c| w.wanted(c) && c.expires() >= w.now && seen.insert(c.thumbprint)).collect()
+        .filter(|c| c.gost && c.expires() >= w.now && seen.insert(c.thumbprint)).collect()
 }
 
 /// Проверить отзыв у `revocation_candidates` и записать отозванные в `w.revoked`. `check(der)` — true только для
@@ -267,9 +264,6 @@ pub fn mark_revoked(w: &mut World, check: &mut dyn FnMut(&[u8]) -> bool, out_of_
 pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> {
     let doomed: Vec<bool> = w.containers.iter().map(|c| w.deletable(c)).collect();
     let reg_doomed: Vec<bool> = w.reg.iter().map(|r| w.reg_deletable(r)).collect();
-    let thumbs: HashSet<[u8; 20]> = w.containers.iter().zip(&doomed).filter(|(_, d)| **d).filter_map(|(c, _)| c.cert.as_ref())
-        .chain(w.reg.iter().zip(&reg_doomed).filter(|(_, d)| **d).filter_map(|(r, _)| r.cert.as_ref()))
-        .map(|c| c.thumbprint).collect();
     let survives = |t: &Target| match t {
         Target::KName(_) | Target::KFolder(_) => w.containers.iter().zip(&doomed).any(|(c, d)| !d && w.points_to(t, c)),
         Target::Reg(n) => w.reg.iter().zip(&reg_doomed).any(|(r, d)| !d && r.name.to_lowercase() == *n),
@@ -279,7 +273,7 @@ pub fn plan_delete_expired(w: &World, log: &mut dyn FnMut(&str)) -> Vec<Action> 
     for (loc, certs) in &w.stores {
         for s in certs {
             let ci = &s.cert;
-            if !w.wanted(ci) || !w.dead(ci) || !(ci.gost || thumbs.contains(&ci.thumbprint)) { continue; }
+            if !ci.gost || !w.dead(ci) { continue; }
             let Some(p) = &s.prov else { continue }; // без привязки — не наш
             let t = w.target(&p.container);
             if survives(&t) { continue; }

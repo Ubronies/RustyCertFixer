@@ -16,8 +16,11 @@ fn parse_reads_subject_fields() {
     assert_eq!(c.snils.as_deref(), Some("00000000000"));
     assert_eq!(c.kpp, None);
     assert_eq!(c.serial_hex, "12ABCD");
-    assert!(!c.gost);
-    assert_eq!(c.key_alg, KeyAlg::Other);
+    assert!(c.gost);
+    assert_eq!(c.key_alg, KeyAlg::Gost2012_256);
+    let rsa = parse_der(&make_cert(Spec { gost: false, ..Spec::default() })).unwrap();
+    assert!(!rsa.gost);
+    assert_eq!(rsa.key_alg, KeyAlg::Other);
 }
 
 #[test]

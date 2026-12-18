@@ -38,7 +38,6 @@ fn world(root: &Path, containers: Vec<Container>, stores: Vec<(&str, Vec<StoredC
         stores: stores.into_iter().map(|(l, v)| (l.to_string(), v)).collect(),
         reg: vec![],
         now: NOW,
-        gost_only: false,
         k_volume: None,
         profiles: vec![],
         incomplete: vec![],

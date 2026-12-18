@@ -38,7 +38,6 @@ fn world(root: &Path, stores: Vec<(&str, Vec<StoredCert>)>) -> World {
         stores: stores.into_iter().map(|(l, v)| (l.to_string(), v)).collect(),
         reg: vec![],
         now: NOW,
-        gost_only: false,
         k_volume: Some(r"FAT12\TESTVOL_X".into()),
         profiles: vec![],
         incomplete: vec![],

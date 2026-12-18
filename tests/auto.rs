@@ -38,7 +38,6 @@ fn world(root: &Path, stores: Vec<StoredCert>, vol: Option<&str>) -> World {
         stores: vec![(S1.into(), vec![]), ("LocalMachine".into(), stores)],
         reg: vec![],
         now: NOW,
-        gost_only: false,
         k_volume: vol.map(Into::into),
         profiles: vec![Profile { sid: S1.into(), path: root.join("profile") }],
         incomplete: vec![],

@@ -1,5 +1,5 @@
 //! Генератор тестовых сертификатов (все данные выдуманные).
-use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, DnValue, KeyPair, SerialNumber};
+use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, DnValue, KeyPair, PKCS_ECDSA_P256_SHA256, SerialNumber};
 use time::{OffsetDateTime, macros::datetime};
 
 pub struct Spec {
@@ -8,11 +8,13 @@ pub struct Spec {
     pub key_period_end: Option<&'static str>,
     /// Значение unstructuredName (1.2.840.113549.1.9.2) в subject.
     pub unstructured: Option<&'static str>,
+    /// Ключ ГОСТ 2012-256: только такие сертификаты программа и берёт в работу.
+    pub gost: bool,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Spec { not_after: datetime!(2038-04-28 0:00 UTC), key_period_end: None, unstructured: None }
+        Spec { not_after: datetime!(2038-04-28 0:00 UTC), key_period_end: None, unstructured: None, gost: true }
     }
 }
 
@@ -44,5 +46,13 @@ pub fn make_cert(spec: Spec) -> Vec<u8> {
         der.extend(end.as_bytes());
         p.custom_extensions.push(CustomExtension::from_oid_content(&[2, 5, 29, 16], der));
     }
-    p.self_signed(&KeyPair::generate().unwrap()).unwrap().der().to_vec()
+    let mut der = p.self_signed(&KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap()).unwrap().der().to_vec();
+    if spec.gost {
+        // rcgen не умеет ГОСТ: в алгоритме ключа (ecPublicKey, prime256v1) ставим OID ГОСТ той же длины; подпись не сверяется
+        let ec = b"\x06\x07\x2A\x86\x48\xCE\x3D\x02\x01\x06\x08\x2A\x86\x48\xCE\x3D\x03\x01\x07";
+        let gost = b"\x06\x08\x2A\x85\x03\x07\x01\x01\x01\x01\x06\x07\x2A\x86\x48\xCE\x3D\x02\x01";
+        let at = der.windows(ec.len()).position(|w| w == ec).unwrap();
+        der[at..at + ec.len()].copy_from_slice(gost);
+    }
+    der
 }

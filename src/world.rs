@@ -47,5 +47,5 @@ pub fn load_world(root: &Path, now: OffsetDateTime, log: &mut dyn FnMut(&str)) -
     let k_volume = containers.iter().filter(|c| c.complete && !c.name.is_empty())
         .find_map(|c| unique_name(&crate::container::reader_fqcn(root, &c.name), 80).ok().and_then(|u| volume_of(&u)));
     if k_volume.is_none() { log("Том диска K не определён: установка и удаление по уникальным именам отключены"); }
-    Ok(World { root: root.into(), containers, stores, reg: crate::cpreg::list(), now, gost_only: true, k_volume, profiles, incomplete, revoked: Default::default() })
+    Ok(World { root: root.into(), containers, stores, reg: crate::cpreg::list(), now, k_volume, profiles, incomplete, revoked: Default::default() })
 }

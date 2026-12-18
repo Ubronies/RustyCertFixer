@@ -122,6 +122,6 @@ pub fn world(now: OffsetDateTime) -> (World, RevCache) {
     cache.insert([12; 20], Revocation::Revoked);
     cache.insert([2; 20], Revocation::Good);
     cache.insert([21; 20], Revocation::Revoked);
-    let w = World { root, containers, stores, reg: vec![], now, gost_only: true, k_volume: Some(r"FAT12\DEMO_K".into()), profiles, incomplete: vec![], revoked: Default::default() };
+    let w = World { root, containers, stores, reg: vec![], now, k_volume: Some(r"FAT12\DEMO_K".into()), profiles, incomplete: vec![], revoked: Default::default() };
     (w, cache)
 }
