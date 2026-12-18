@@ -535,8 +535,6 @@ pub struct DetailsView {
     pub profiles_line: String,
     /// сертификат без папки на K: ключа нет, проверять и показывать на K нечего
     pub no_k: bool,
-    pub thumb: String,
-    pub folder: String,
     pub has_cert: bool,
 }
 
@@ -587,8 +585,6 @@ fn details_of(w: &World, c: &Container, s: Status, cache: &RevCache, rename_plan
         in_profiles,
         profiles_line: format!("Ещё в профилях: {}", if in_profiles > 0 { in_profiles.to_string() } else { "нет".into() }),
         no_k: false,
-        thumb: ci.map_or(String::new(), |c| thumb_hex(&c.thumbprint)),
-        folder: c.folder.clone(),
         has_cert: ci.is_some(),
     }
 }

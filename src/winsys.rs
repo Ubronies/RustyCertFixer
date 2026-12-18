@@ -33,6 +33,9 @@ pub fn system_dir() -> PathBuf {
     PathBuf::from(String::from_utf16_lossy(&b[..n]))
 }
 
+/// Местное время; пояс не определить — UTC.
+pub fn now() -> time::OffsetDateTime { time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc()) }
+
 /// Известная папка (SHGetKnownFolderPath), без доверия переменным окружения.
 pub fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
@@ -146,22 +149,11 @@ pub fn reg_get_string(k: HKEY, name: &str) -> Option<String> {
 /// `<ProgramData>\RCF` через SHGetKnownFolderPath, без доверия переменным окружения.
 /// При первом обращении в процессе папка создаётся и получает защищённые права (см. `secure_dir`).
 pub fn rcf_data_dir() -> PathBuf {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
     static SECURED: std::sync::Once = std::sync::Once::new();
-    let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
-    // SAFETY: p — выходной параметр; строку освобождаем CoTaskMemFree в любом случае
-    let base = unsafe {
-        let ok = SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut p) == 0;
-        let s = if ok { from_wide(p) } else { String::new() };
-        CoTaskMemFree(p as *const _);
-        s
-    };
-    let dir = PathBuf::from(if base.is_empty() { r"C:\ProgramData".into() } else { base }).join("RCF");
+    let dir = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData).unwrap_or_else(|| r"C:\ProgramData".into()).join("RCF");
     SECURED.call_once(|| if let Err(e) = secure_dir(&dir) {
         // applog::log снова вызвал бы rcf_data_dir изнутри call_once — пишем напрямую
-        let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-        crate::applog::log_to(&dir.join("logs"), now, &format!("Права на {} не заданы: {e}", dir.display()));
+        crate::applog::log_to(&dir.join("logs"), now(), &format!("Права на {} не заданы: {e}", dir.display()));
     });
     dir
 }

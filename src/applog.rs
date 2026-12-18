@@ -9,8 +9,6 @@ const KEEP_DAYS: i64 = 90;
 
 fn dir() -> PathBuf { crate::winsys::rcf_data_dir().join("logs") }
 
-fn now() -> OffsetDateTime { OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()) }
-
 fn file_date(name: &str) -> Option<Date> {
     let d = name.strip_prefix("rcf-")?.strip_suffix(".log")?;
     Date::parse(d, format_description!("[year]-[month]-[day]")).ok()
@@ -19,7 +17,7 @@ fn file_date(name: &str) -> Option<Date> {
 /// Дата-время по местному времени + строка; при смене даты (и первом вызове) — чистка старых файлов.
 pub fn log(line: &str) {
     static ROTATED: std::sync::Mutex<Option<Date>> = std::sync::Mutex::new(None);
-    let (d, t) = (dir(), now());
+    let (d, t) = (dir(), crate::winsys::now());
     if let Ok(mut last) = ROTATED.lock() && *last != Some(t.date()) {
         *last = Some(t.date());
         rotate(&d, t);

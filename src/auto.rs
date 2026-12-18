@@ -163,8 +163,7 @@ fn run_auto_inner() -> i32 {
         return 0;
     }
     let root = Path::new(r"K:\");
-    let now = || time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    let mut load = || crate::world::load_world(root, now(), &mut |l| crate::applog::log(l));
+    let mut load = || crate::world::load_world(root, crate::winsys::now(), &mut |l| crate::applog::log(l));
     let mut eff = crate::ops::RealEffects::new();
     // ночью сеть может висеть на каждом сертификате: вся проверка отзыва — не дольше 10 минут
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);

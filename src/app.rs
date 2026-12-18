@@ -8,6 +8,7 @@ use rcf::settings::Settings;
 use rcf::status::Status;
 use rcf::token::TokenContainer;
 use rcf::view::{self, Axis, Filter, RevCache};
+use rcf::winsys::now;
 use rcf::world::LoadError;
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -15,7 +16,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use time::OffsetDateTime;
 
 const ROOT: &str = r"K:\";
 const AUTO_BUSY: &str = "Идёт автоматическая обработка, попробуйте позже";
@@ -30,27 +30,22 @@ fn lock() -> Result<rcf::auto::AutoLock, String> {
     })
 }
 
-/// Идёт обновление при старте: окно не закрывается, пока exe меняется.
-static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Обновление при старте окна: под мьютексом авторежима, занят — молча пропускаем.
+/// Обновление при старте окна, в фоне: чтению ключей не мешает.
 fn spawn_update(ui: &MainWindow) {
-    UPDATING.store(true, std::sync::atomic::Ordering::SeqCst);
     let weak = ui.as_weak();
-    std::thread::spawn(move || {
-        struct Done;
-        impl Drop for Done { fn drop(&mut self) { UPDATING.store(false, std::sync::atomic::Ordering::SeqCst); } }
-        let _done = Done;
-        let Ok(_lock) = rcf::auto::auto_lock(0) else { return };
-        match rcf::update::check_and_apply() {
-            Ok(Some(v)) => {
-                log(&format!("Обновление: установлена версия {v}"));
-                let _ = weak.upgrade_in_event_loop(move |ui| show(&ui, &format!("Установлена версия {v} — перезапустите RCF"), false));
-            }
-            Ok(None) => {}
-            Err(e) => log(&format!("Обновление: {e}")),
+    std::thread::spawn(move || match rcf::update::check_and_apply() {
+        Ok(Some(v)) => {
+            log(&format!("Обновление: установлена версия {v}"));
+            let _ = weak.upgrade_in_event_loop(move |ui| show(&ui, &format!("Установлена версия {v} — перезапустите RCF"), false));
         }
+        Ok(None) => {}
+        Err(e) => log(&format!("Обновление: {e}")),
     });
+}
+
+/// Предупреждение к удалению: какие хранилища не прочитаны и что из-за этого останется.
+fn unread(w: &World) -> String {
+    format!("Папки ключей и контейнеры в реестре не удаляются: к ним может быть привязан действующий сертификат. Не прочитано: {}.", w.incomplete.join(", "))
 }
 
 /// Что ждёт «Выполнить» в окне подтверждения.
@@ -281,8 +276,6 @@ fn wire_view(ui: &MainWindow) {
     ui.on_query_changed(move || refresh(&weak.unwrap()));
 }
 
-fn now() -> OffsetDateTime { OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc()) }
-
 fn log(l: &str) { rcf::applog::log(l) }
 
 /// Строка внизу: результат или ошибка.
@@ -457,10 +450,8 @@ fn ask_exec(ui: &MainWindow, action: &'static str, label: &'static str, make: Ma
         return confirm(ui, label, &area, &format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", ")),
             "", vec![], "", Pending::Info { _tmp: None });
     }
-    if plan.is_empty() { return show(ui, &format!("{empty}. {area}"), false); }
-    let warn = if action.starts_with("delete") && !w.incomplete.is_empty() {
-        format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", "))
-    } else { String::new() };
+    let warn = if action.starts_with("delete") && !w.incomplete.is_empty() { unread(&w) } else { String::new() };
+    if plan.is_empty() { return show(ui, format!("{empty}. {warn} {area}").replace("  ", " ").trim(), false); }
     let n = plan.len();
     confirm(ui, &format!("{label}: {}", view::plural(n, "действие", "действия", "действий")),
         &format!("{area}\n\n{}", ops::describe(&w, &plan)), &warn, &view::backup_hint(&w.root, action), vec![], "Выполнить",
@@ -476,27 +467,20 @@ fn tidy_section(w: &World, n: usize, title: &str, plan: &[Action], empty: &str) 
 fn ask_tidy(ui: &MainWindow) {
     let Some((w, td, sc)) = with(|s| { let w = s.world.clone()?; let sc = scope(s); Some((w.clone(), view::tidy(&w, &sc, &mut log), sc)) }) else { return };
     let area = view::scope_line(&w, &sc);
+    let warn = if td.rename_skipped { format!("{RENAME_INCOMPLETE}. {}", unread(&w)) } else { String::new() };
     if td.delete.is_empty() && td.rename.is_empty() && td.install.is_empty() {
-        if td.rename_skipped {
-            return confirm(ui, "Навести порядок", &area, &format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", ")),
-                "", vec![], "", Pending::Info { _tmp: None });
-        }
-        return show(ui, &format!("Всё уже в порядке. {area}"), false);
+        if td.rename_skipped { return confirm(ui, "Навести порядок", &area, &warn, "", vec![], "", Pending::Info { _tmp: None }); }
+        return show(ui, &format!("Делать нечего, пропущенное — в журнале. {area}"), false);
     }
-    let rename_empty = if td.rename_skipped { "пропущено — не все хранилища прочитаны" } else { "имена уже в порядке" };
+    let rename_empty = if td.rename_skipped { "пропущено — не все хранилища прочитаны" } else { "переименовывать нечего" };
     let body = [
         area.clone(),
         tidy_section(&w, 1, "Удалить истёкшие и отозванные", &td.delete, "удалять нечего"),
         tidy_section(&w, 2, "Привести имена", &td.rename, rename_empty),
-        tidy_section(&w, 3, "Установить на ПК", &td.install, "всё уже установлено"),
+        tidy_section(&w, 3, "Установить на ПК", &td.install, "устанавливать нечего"),
     ].join("\n\n");
-    let mut warn = vec![];
-    if td.rename_skipped { warn.push(format!("{RENAME_INCOMPLETE}. Не прочитано: {}.", w.incomplete.join(", "))); }
-    else if !w.incomplete.is_empty() && !td.delete.is_empty() {
-        warn.push(format!("Не прочитано: {}. Сертификаты в этих хранилищах останутся.", w.incomplete.join(", ")));
-    }
     let zip = format!("по копии на каждый шаг в {}", w.root.join("_RCF").join("backup").display());
-    confirm(ui, "Навести порядок", &body, &warn.join(" "), &zip, vec![], "Выполнить", Pending::Tidy { tidy: td, scope: sc, base: w });
+    confirm(ui, "Навести порядок", &body, &warn, &zip, vec![], "Выполнить", Pending::Tidy { tidy: td, scope: sc, base: w });
 }
 
 fn current_container(s: &State) -> Option<(Arc<World>, usize)> { Some((s.world.clone()?, s.current?)) }
@@ -533,10 +517,11 @@ fn start_import(ui: &MainWindow, path: PathBuf) {
     let ts = now().format(time::macros::format_description!("[year][month][day]-[hour][minute][second]")).unwrap_or_default();
     let tmp = TmpDir::new(w.root.join("_RCF").join("tmp").join(format!("import-{ts}")));
     // tmp живёт в замыкании, затем в Pending: при любом исходе (ошибка, паника, отмена, закрытие) папка удаляется
-    spawn(ui, "Распаковываю и ищу ключи…", true, move || -> Result<_, String> {
-        let _lock = lock()?;
-        archive::extract(&path, tmp.path())?;
-        let found = archive::find_containers(tmp.path());
+    // архив распаковывается на K — под мьютексом и без закрытия окна; папка только читается
+    let dir = path.is_dir();
+    spawn(ui, if dir { "Ищу ключи в папке…" } else { "Распаковываю и ищу ключи…" }, !dir, move || -> Result<_, String> {
+        let _lock = if dir { None } else { Some(lock()?) };
+        let found = archive::find_source(&path, tmp.path())?;
         let (items, msgs) = archive::plan_import(&w, &found);
         Ok((items, msgs, tmp))
     }, |ui, r| match r {
@@ -544,7 +529,7 @@ fn start_import(ui: &MainWindow, path: PathBuf) {
         Ok((items, msgs, tmp)) => {
             show(ui, "", false);
             if items.is_empty() {
-                let body = if msgs.is_empty() { "В архиве не найдено ни одного контейнера".into() } else { msgs.join("\n") };
+                let body = if msgs.is_empty() { "Не найдено ни одного контейнера".into() } else { msgs.join("\n") };
                 return confirm(ui, "Добавлять нечего", &body, "", "", vec![], "", Pending::Info { _tmp: Some(tmp) });
             }
             let mut body: Vec<String> = items.iter().map(|i| format!("{}: {}, до {}{}",
@@ -560,13 +545,17 @@ fn start_import(ui: &MainWindow, path: PathBuf) {
 
 fn wire_actions(ui: &MainWindow) {
     let weak = ui.as_weak();
-    ui.on_reload(move || start_load(&weak.unwrap()));
+    ui.on_reload(move || {
+        // сертификат могли отозвать после прошлой проверки: помним только подтверждённый отзыв
+        with(|s| s.cache.retain(|_, r| *r == Revocation::Revoked));
+        start_load(&weak.unwrap());
+    });
 
     let weak = ui.as_weak();
-    ui.on_act_rename(move || ask_exec(&weak.unwrap(), "rename", "Привести имена", |_, rp| rp.to_vec(), None, "Имена уже в порядке"));
+    ui.on_act_rename(move || ask_exec(&weak.unwrap(), "rename", "Привести имена", |_, rp| rp.to_vec(), None, "Переименовывать нечего, пропущенное — в журнале"));
     let weak = ui.as_weak();
     ui.on_act_install(move || ask_exec(&weak.unwrap(), "install", "Установить на ПК", |w, _| ops::plan_install(w), None,
-        "Все действующие сертификаты уже установлены"));
+        "Устанавливать нечего, пропущенное — в журнале"));
     let weak = ui.as_weak();
     ui.on_act_delete_expired(move || ask_exec(&weak.unwrap(), "delete-expired", "Удалить истёкшие и отозванные",
         |w, _| ops::plan_delete_expired(w, &mut log), None, "Истёкших и отозванных среди выбранных нет"));
@@ -763,7 +752,7 @@ pub fn run(demo: Option<(World, RevCache)>) {
     ui.window().on_close_requested(move || {
         let ui = weak.unwrap();
         // чтение и проверки можно бросить; меняющую работу — нет
-        if UPDATING.load(std::sync::atomic::Ordering::SeqCst) {
+        if rcf::update::SWAPPING.load(std::sync::atomic::Ordering::SeqCst) {
             show(&ui, "Идёт обновление RCF, подождите", true);
             slint::CloseRequestResponse::KeepWindowShown
         } else if with(|s| s.mutating) {
@@ -788,9 +777,12 @@ pub fn run(demo: Option<(World, RevCache)>) {
             refresh(&ui);
         }
         None => spawn(&ui, "Читаю диск K и хранилища пользователей…", false, || {
-            // распакованные ключи прошлых импортов, если окно тогда упало или его закрыли
-            let n = archive::sweep_import_tmp(Path::new(ROOT));
-            if n > 0 { log(&format!("Удалены остатки прошлых импортов: {n}")); }
+            // распакованные ключи прошлых импортов, если окно тогда упало или его закрыли; под мьютексом —
+            // импорт в другом окне RCF может идти прямо сейчас
+            if let Ok(_lock) = lock() {
+                let n = archive::sweep_import_tmp(Path::new(ROOT));
+                if n > 0 { log(&format!("Удалены остатки прошлых импортов: {n}")); }
+            }
             load()
         }, apply_load),
     }

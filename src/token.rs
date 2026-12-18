@@ -46,7 +46,7 @@ fn enum_fqcns(prov_type: u32) -> Vec<String> {
         // SAFETY: буфер и длина согласованы
         if unsafe { CryptGetProvParam(prov, PP_ENUMCONTAINERS, buf.as_mut_ptr(), &mut len, flag | CRYPT_FQCN_FLAG) } == 0 {
             let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(259) { eprintln!("rcf: перечисление контейнеров (тип {prov_type}): {e}"); } // 259 = ERROR_NO_MORE_ITEMS
+            if e.raw_os_error() != Some(259) { crate::applog::log(&format!("Токены: контейнеры не перечислены (тип {prov_type}): {e}")); } // 259 = ERROR_NO_MORE_ITEMS
             break;
         }
         out.push(decode_ansi(&buf[..len as usize]).trim_end_matches('\0').to_string());
@@ -99,20 +99,8 @@ pub fn find_csptest(dirs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn program_dirs() -> Vec<PathBuf> {
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath};
-    let mut out = vec![];
-    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
-        let mut p: *mut u16 = std::ptr::null_mut();
-        // SAFETY: id — статический GUID; строку, выданную системой, освобождаем CoTaskMemFree
-        unsafe {
-            if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) == 0 {
-                out.push(PathBuf::from(crate::winsys::from_wide(p)));
-            }
-            CoTaskMemFree(p as *const _);
-        }
-    }
-    out
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86};
+    [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86].into_iter().filter_map(crate::winsys::known_folder).collect()
 }
 
 /// Аргументы csptest; `-silent` нет — КриптоПро сам спросит ПИН и пароль.
@@ -174,7 +162,7 @@ pub fn copy_to_root(src: &TokenContainer, root: &Path, new_name: &str) -> Result
             Ok(to)
         }
         Some(_) => Ok(dir),
-        None => { eprintln!("rcf: имя папки по сертификату не получилось, оставлено {}", dir.display()); Ok(dir) }
+        None => { crate::applog::log(&format!("Токен: имя папки по сертификату не получилось, оставлено {}", dir.display())); Ok(dir) }
     }
 }
 

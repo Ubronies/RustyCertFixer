@@ -293,7 +293,6 @@ fn rows_and_details_from_world() {
     assert_eq!((d.key_type.as_str(), d.source.as_str(), d.revocation.as_str()), ("ГОСТ 2012-256", "из файла .cer", "не отозван"));
     assert_eq!((d.inn.as_str(), d.inn_le.as_str(), d.snils.as_str(), d.kpp.as_str()), ("770000000000", "7700000000", "00000000000", "—"));
     assert_eq!((d.on_pc.as_str(), d.in_profiles), ("да", 1));
-    assert_eq!(d.thumb, "02".repeat(20));
     let d0 = details(&w, 0, 30, &cache, &plan);
     assert_eq!((d0.stamp.as_str(), d0.key_until.as_str(), d0.key_short), ("Истёк 19.06.2024", "19.06.2024 — раньше сертификата", true));
     assert_eq!(d0.cert_until, "28.04.2038");
